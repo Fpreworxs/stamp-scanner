@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#0e1116">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>Stamp Scanner</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <!-- Camera / still image + detection overlay -->
+  <main id="stage">
+    <video id="video" playsinline muted autoplay></video>
+    <img id="still" alt="" hidden>
+    <canvas id="overlay"></canvas>
+  </main>
+
+  <div id="hud" hidden>-- fps · 0 boxes</div>
+
+  <!-- Landing / start screen -->
+  <section id="intro">
+    <img src="icons/icon-192.png" width="96" height="96" alt="">
+    <h1>Stamp Scanner</h1>
+    <p>Point the rear camera at stamps. Valuable ones get a <b class="red">red</b> box. Tap a box to identify it.</p>
+    <button id="introStart" class="big primary">Start camera</button>
+    <p class="small">or use <b>Photo</b> to scan a picture · set your API key in <b>Settings</b></p>
+  </section>
+
+  <div id="loading" hidden><div class="spinner"></div><span id="loadingText">Loading…</span></div>
+
+  <!-- Bottom toolbar -->
+  <nav id="toolbar">
+    <button id="btnCamera"><i>📷</i><span>Start</span></button>
+    <button id="btnPhoto"><i>🖼️</i><span>Photo</span></button>
+    <button id="btnAuto" aria-pressed="false"><i>✨</i><span>Auto-ID</span></button>
+    <button id="btnInv"><i>🗂️</i><span>Inventory</span></button>
+    <button id="btnSet"><i>⚙️</i><span>Settings</span></button>
+    <input id="photoInput" type="file" accept="image/*" hidden>
+  </nav>
+
+  <!-- Inventory panel -->
+  <section id="inventory" class="panel" hidden>
+    <header>
+      <button class="back" data-close>←</button><h2>Inventory</h2>
+      <span class="spacer"></span>
+      <button id="invMenuBtn" class="icon" aria-label="Export / import">⋯</button>
+    </header>
+    <div class="toolrow">
+      <input id="invSearch" type="search" placeholder="Search country, year, colour, notes…">
+      <select id="invSort">
+        <option value="value">Value ↓</option>
+        <option value="date">Newest</option>
+        <option value="country">Country</option>
+      </select>
+    </div>
+    <div id="invTotal" class="total"></div>
+    <div id="invMenu" class="menu" hidden>
+      <button id="exportCsv">Export CSV</button>
+      <button id="exportJson">Export JSON (with images)</button>
+      <button id="importJson">Import JSON…</button>
+      <input id="importInput" type="file" accept="application/json,.json" hidden>
+    </div>
+    <ul id="invList"></ul>
+  </section>
+
+  <!-- Settings panel -->
+  <section id="settings" class="panel" hidden>
+    <header><button class="back" data-close>←</button><h2>Settings</h2></header>
+    <div class="form">
+      <h3>Identification provider</h3>
+      <label>Provider
+        <select id="setProvider">
+          <option value="gemini">Google Gemini</option>
+          <option value="openai">OpenAI-compatible (xAI, OpenAI, OpenRouter…)</option>
+          <option value="mock">Mock (testing, no key)</option>
+        </select>
+      </label>
+      <div data-provider="gemini">
+        <label>Gemini API key <input id="setGeminiKey" type="password" autocomplete="off" placeholder="AIza…"></label>
+        <label>Model <input id="setGeminiModel" list="geminiModels" autocapitalize="off">
+          <datalist id="geminiModels"><option value="gemini-2.5-flash"><option value="gemini-2.5-pro"><option value="gemini-2.5-flash-lite"></datalist></label>
+      </div>
+      <div data-provider="openai">
+        <label>Preset
+          <select id="setPreset">
+            <option value="xai|grok-4">xAI — grok-4</option>
+            <option value="openai|gpt-4.1-mini">OpenAI — gpt-4.1-mini</option>
+            <option value="openai|gpt-4o">OpenAI — gpt-4o</option>
+            <option value="openrouter|google/gemini-2.5-flash">OpenRouter — gemini-2.5-flash</option>
+            <option value="openrouter|openai/gpt-4o">OpenRouter — gpt-4o</option>
+            <option value="custom|">Custom…</option>
+          </select></label>
+        <label>Base URL <input id="setBaseUrl" type="url" autocapitalize="off" placeholder="https://api.x.ai/v1"></label>
+        <label>Model <input id="setModel" autocapitalize="off"></label>
+        <label>API key <input id="setOpenaiKey" type="password" autocomplete="off" placeholder="sk-… / xai-…"></label>
+      </div>
+      <div class="row">
+        <button id="btnTest">Test connection</button><span id="testResult" class="small"></span>
+      </div>
+      <p class="small">Keys are stored only in this browser (localStorage) and are sent only to the provider you selected.</p>
+
+      <h3>Overlay</h3>
+      <label>Highlight in red above (EUR) <input id="setThreshold" type="number" min="0" step="1" inputmode="decimal"></label>
+      <label>Compare using
+        <select id="setCompare"><option value="high">Upper estimate</option><option value="mid">Mid of range</option></select></label>
+      <label>Recognition-memory strictness (max hash distance, 0–32)
+        <input id="setHashDist" type="number" min="0" max="32" step="1" inputmode="numeric"></label>
+      <p class="small">Estimated values are rough AI guesses, not catalogue values.</p>
+      <button id="btnClearData" class="danger">Clear settings &amp; keys</button>
+    </div>
+  </section>
+
+  <!-- Stamp detail / result card -->
+  <section id="sheet" class="sheet" hidden>
+    <div class="sheet-body">
+      <header><h2 id="sheetTitle">Stamp</h2><span class="spacer"></span><button class="icon" data-close aria-label="Close">✕</button></header>
+      <div class="sheet-top"><img id="sheetThumb" alt=""><div id="sheetValue"></div></div>
+      <p class="note">Values are rough AI estimates, not catalogue values.</p>
+      <form id="sheetForm" class="form"></form>
+      <div class="row">
+        <button id="sheetSave" class="primary">Save</button>
+        <button id="sheetDelete" class="danger">Delete</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="toast" hidden></div>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

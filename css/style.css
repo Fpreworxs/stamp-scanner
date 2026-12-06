@@ -1,0 +1,92 @@
+/* Stamp Scanner — dark, touch-first theme */
+:root { --bg:#0e1116; --panel:#171b22; --line:#2a313c; --text:#e8ecf1; --dim:#8b95a3;
+        --accent:#4aa3ff; --red:#ff3b30; --green:#34c759; --yellow:#ffd60a; --bar:64px; }
+* { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html,body { margin:0; height:100%; background:#000; color:var(--text); overflow:hidden;
+  font:16px/1.4 system-ui,-apple-system,Roboto,sans-serif; overscroll-behavior:none; }
+[hidden] { display:none !important; }
+
+/* stage */
+#stage { position:fixed; inset:0; background:#000; }
+#video,#still,#overlay { position:absolute; inset:0; width:100%; height:100%; }
+#video { object-fit:cover; }
+#still { object-fit:contain; }
+#overlay { touch-action:manipulation; }
+
+#hud { position:fixed; top:calc(env(safe-area-inset-top) + 8px); left:8px; padding:4px 10px; border-radius:12px;
+  background:rgba(0,0,0,.55); font:600 13px ui-monospace,monospace; pointer-events:none; z-index:5; }
+
+/* intro */
+#intro { position:fixed; inset:0 0 var(--bar) 0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+  gap:10px; padding:24px; text-align:center; background:radial-gradient(circle at 50% 30%,#1d2633,#0b0e13); z-index:4; }
+#intro h1 { margin:4px 0 0; font-size:30px; }
+#intro p { max-width:320px; margin:0; color:var(--dim); }
+#intro .red { color:var(--red); }
+.small { font-size:13px; color:var(--dim); }
+
+#loading { position:fixed; left:50%; top:45%; transform:translate(-50%,-50%); z-index:9; display:flex; gap:12px; align-items:center;
+  padding:14px 20px; border-radius:14px; background:rgba(0,0,0,.8); }
+.spinner { width:22px; height:22px; border:3px solid #444; border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite; }
+@keyframes spin { to { transform:rotate(360deg); } }
+
+/* toolbar */
+#toolbar { position:fixed; left:0; right:0; bottom:0; z-index:6; display:flex; padding-bottom:env(safe-area-inset-bottom);
+  background:rgba(14,17,22,.94); border-top:1px solid var(--line); height:calc(var(--bar) + env(safe-area-inset-bottom)); }
+#toolbar button { flex:1; min-width:0; border:0; background:none; color:var(--text); display:flex; flex-direction:column;
+  align-items:center; justify-content:center; gap:1px; font-size:11px; height:var(--bar); }
+#toolbar button i { font-style:normal; font-size:22px; line-height:1; }
+#toolbar button:active { background:#222a35; }
+#toolbar button[aria-pressed="true"] { color:var(--yellow); }
+#toolbar button.live { color:var(--red); }
+
+/* generic controls */
+button { font:inherit; color:var(--text); background:#232a35; border:1px solid var(--line); border-radius:12px; padding:12px 16px; min-height:48px; }
+button.primary { background:var(--accent); color:#04121f; border-color:transparent; font-weight:700; }
+button.danger { color:#ff6b62; }
+button.big { font-size:18px; padding:16px 32px; min-height:56px; }
+button.icon { padding:0; width:48px; font-size:22px; }
+input,select,textarea { font:inherit; color:var(--text); background:#0f1319; border:1px solid var(--line); border-radius:10px;
+  padding:12px; min-height:48px; width:100%; }
+
+/* panels */
+.panel { position:fixed; inset:0; z-index:20; background:var(--bg); display:flex; flex-direction:column; padding-top:env(safe-area-inset-top); }
+.panel > header, .sheet header { display:flex; align-items:center; gap:8px; padding:6px 8px; }
+.panel h2, .sheet h2 { margin:0; font-size:20px; }
+.spacer { flex:1; }
+.back { width:48px; padding:0; font-size:22px; }
+.toolrow { display:flex; gap:8px; padding:0 12px 8px; }
+.toolrow select { width:130px; }
+.total { padding:4px 14px 10px; color:var(--dim); font-size:14px; }
+.total b { color:var(--text); }
+.menu { position:absolute; right:10px; top:56px; z-index:3; background:#222a35; border:1px solid var(--line); border-radius:12px; padding:6px; display:flex; flex-direction:column; gap:6px; }
+#invList { list-style:none; margin:0; padding:0 0 24px; overflow:auto; flex:1; }
+#invList li { display:flex; gap:12px; padding:10px 14px; border-top:1px solid var(--line); align-items:center; }
+#invList li:active { background:#1d232c; }
+#invList img { width:56px; height:56px; object-fit:contain; background:#000; border-radius:8px; flex:none; }
+#invList .t { flex:1; min-width:0; }
+#invList .t b, #invList .t span { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#invList .t span { color:var(--dim); font-size:13px; }
+#invList .v { font-weight:700; color:var(--green); white-space:nowrap; }
+#invList .v.hi { color:var(--red); }
+.empty { padding:40px 20px; text-align:center; color:var(--dim); }
+
+.form { padding:8px 14px 28px; overflow:auto; display:flex; flex-direction:column; gap:12px; }
+.form h3 { margin:10px 0 0; font-size:15px; color:var(--dim); text-transform:uppercase; letter-spacing:.06em; }
+.form label { display:flex; flex-direction:column; gap:4px; font-size:13px; color:var(--dim); }
+.form .pair { display:flex; gap:10px; }
+.form .pair label { flex:1; }
+.row { display:flex; gap:10px; align-items:center; padding:0 14px; flex-wrap:wrap; }
+.panel .form { flex:1; }
+
+/* sheet */
+.sheet { position:fixed; inset:0; z-index:30; background:rgba(0,0,0,.55); display:flex; align-items:flex-end; }
+.sheet-body { width:100%; max-height:92%; overflow:auto; background:var(--panel); border-radius:20px 20px 0 0; padding-bottom:calc(16px + env(safe-area-inset-bottom)); }
+.sheet-top { display:flex; gap:14px; padding:4px 14px; align-items:center; }
+.sheet-top img { width:96px; height:96px; object-fit:contain; background:#000; border-radius:10px; }
+#sheetValue { font-size:26px; font-weight:800; }
+#sheetValue small { display:block; font-size:12px; font-weight:400; color:var(--dim); }
+.note { margin:8px 14px 0; padding:8px 10px; border-radius:8px; background:#2a2410; color:#ffd98a; font-size:13px; }
+.reasoning { font-size:13px; color:var(--dim); white-space:pre-wrap; }
+
+#toast { position:fixed; left:50%; bottom:calc(var(--bar) + env(safe-area-inset-bottom) + 14px); transform:translateX(-50%); z-index:50;
+  max-width:90%; padding:10px 16px; border-radius:12px; background:rgba(30,36,46,.96); border:1px solid var(--line); font-size:14px; }
