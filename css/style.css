@@ -105,6 +105,9 @@ input,select,textarea { font:inherit; color:var(--text); background:#0f1319; bor
 #toast { position:fixed; left:50%; top:calc(env(safe-area-inset-top) + 52px); transform:translateX(-50%); z-index:50;
   max-width:90%; padding:10px 16px; border-radius:12px; background:rgba(30,36,46,.96); border:1px solid var(--line); font-size:14px; }
 
+#quotaWait { position:fixed; left:50%; top:calc(env(safe-area-inset-top) + 104px); transform:translateX(-50%); z-index:51; max-width:90%; padding:6px 14px; border-radius:12px;
+  background:rgba(120,80,0,.95); border:1px solid #c98a00; font-size:13px; pointer-events:none; }
+
 /* shutter + review mode */
 #shutterWrap { position:fixed; left:0; right:0; bottom:calc(var(--bar) + env(safe-area-inset-bottom) + 72px); z-index:6;
   display:flex; justify-content:center; align-items:center; pointer-events:none; }

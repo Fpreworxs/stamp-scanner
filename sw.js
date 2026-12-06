@@ -1,10 +1,10 @@
 // Service worker: app shell cached for offline use; API calls (cross-origin) are never touched.
 // Bump VERSION whenever shell files change so clients pick up the new cache.
-const VERSION = 'v7';
+const VERSION = 'v8';
 const CACHE = `stamp-scanner-${VERSION}`;
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/style.css',
-  'js/main.js', 'js/util.js', 'js/view.js', 'js/crop.js', 'js/sharp.js', 'js/camera.js', 'js/resolution.js', 'js/capture.js', 'js/phash.js', 'js/db.js', 'js/memory.js', 'js/llm.js', 'js/batch.js',
+  'js/main.js', 'js/util.js', 'js/view.js', 'js/crop.js', 'js/sharp.js', 'js/camera.js', 'js/resolution.js', 'js/capture.js', 'js/phash.js', 'js/db.js', 'js/memory.js', 'js/llm.js', 'js/batch.js', 'js/limiter.js',
   'js/settings.js', 'js/tracker.js', 'js/detector.js', 'js/detector-worker.js', 'js/overlay.js', 'js/inventory.js',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png',
 ];

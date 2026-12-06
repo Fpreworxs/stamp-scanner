@@ -106,74 +106,82 @@ const mkView = (w, h, sw, sh, fit) => { const v = new View({ getContext: () => n
 }
 console.log('unit tests passed');
 
-/* ---- batching: chunking, 429 backoff, individual retry, stability ---- */
+/* ---- batching: balanced chunking, grouped retry, stability ---- */
 {
-  const { chunk, withBackoff, identifyEntries, StabilityMonitor, BATCH_MAX, BACKOFF_MS } = await import('../js/batch.js');
-  assert.equal(BATCH_MAX, 12); assert.deepEqual(BACKOFF_MS, [5000, 10000, 20000]);
+  const { chunk, balancedChunks, batchEdgeFor, identifyEntries, StabilityMonitor, BATCH_MAX } = await import('../js/batch.js');
+  assert.equal(BATCH_MAX, 20);
   assert.deepEqual(chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
   assert.deepEqual(chunk([], 12), []);
-  assert.deepEqual(chunk(Array.from({ length: 17 }, (_, i) => i)).map((c) => c.length), [12, 5]);
-  assert.deepEqual(chunk(Array.from({ length: 12 }, (_, i) => i)).map((c) => c.length), [12]);
-
-  const e429 = () => Object.assign(new Error('HTTP 429'), { status: 429 });
-  // backoff: fake clock records the waits; succeeds on the 3rd call
-  {
-    const waits = [], notes = []; let calls = 0;
-    const r = await withBackoff(async () => { if (++calls < 3) throw e429(); return 'ok'; }, { sleep: async (ms) => waits.push(ms), onRateLimit: (i) => notes.push(i.attempt) });
-    assert.equal(r, 'ok'); assert.deepEqual(waits, [5000, 10000]); assert.deepEqual(notes, [1, 2]);
-  }
-  // backoff is bounded: 1 call + 3 retries, then the 429 is rethrown (no endless loop)
-  {
-    const waits = []; let calls = 0;
-    await assert.rejects(withBackoff(async () => { calls++; throw e429(); }, { sleep: async (ms) => waits.push(ms) }), (e) => e.status === 429);
-    assert.equal(calls, 4); assert.deepEqual(waits, [5000, 10000, 20000]);
-  }
-  // other errors are not retried
-  { let calls = 0; await assert.rejects(withBackoff(async () => { calls++; throw new Error('boom'); }, { sleep: async () => {} })); assert.equal(calls, 1); }
+  const idx = (n) => Array.from({ length: n }, (_, i) => i);
+  const sizes = (n) => balancedChunks(idx(n)).map((c) => c.length);
+  assert.deepEqual(sizes(25), [13, 12]); assert.deepEqual(sizes(28), [14, 14]); assert.deepEqual(sizes(29), [10, 10, 9]); assert.deepEqual(sizes(40), [14, 13, 13]); assert.deepEqual(sizes(12), [12]);
+  assert.deepEqual(sizes(20), [20]); assert.deepEqual(sizes(21), [11, 10]); assert.deepEqual(sizes(1), [1]); assert.deepEqual(sizes(0), []);
+  assert.deepEqual(balancedChunks(idx(25)).flat(), idx(25), 'order preserved');
+  assert.deepEqual([12, 13, 20, 24, 25].map((n) => batchEdgeFor(n)), [768, 704, 704, 768, 704]);
 
   const mk = (n) => Array.from({ length: n }, (_, i) => ({ batchUrl: `b${i}`, singleUrl: () => `s${i}` }));
   const R = (u) => ({ is_stamp: true, tag: u });
-  // 17 entries -> 2 batch calls (12 + 5), results in order
+  // 25 entries -> 2 batch calls (13 + 12), results in order, no singles
   {
     const calls = [];
-    const outs = await identifyEntries(mk(17), { settings: {}, sleep: async () => {}, identify: async () => { throw new Error('unexpected single'); },
+    const outs = await identifyEntries(mk(25), { settings: {}, identify: async () => { throw new Error('unexpected single'); },
       identifyBatch: async (_, urls) => { calls.push(urls.length); return urls.map(R); } });
-    assert.deepEqual(calls, [12, 5]); assert.equal(outs.length, 17);
+    assert.deepEqual(calls, [13, 12]); assert.equal(outs.length, 25);
     assert.ok(outs.every((o, i) => o.result.tag === `b${i}` && !o.error && !o.individual));
   }
-  // missing item -> exactly one individual retry (with the 1600 px url); a failing individual retry is an error for that item only
+  // 3 missing -> exactly ONE grouped retry with those 3 crops, not 3 singles
   {
-    const singles = [];
-    const outs = await identifyEntries(mk(4), { settings: {}, sleep: async () => {},
-      identifyBatch: async (_, urls) => urls.map((u, i) => (i === 1 || i === 3 ? null : R(u))),
+    const calls = [];
+    const outs = await identifyEntries(mk(10), { settings: {}, identify: async () => { throw new Error('unexpected single'); },
+      identifyBatch: async (_, urls) => { calls.push(urls.slice()); return urls.map((u, i) => (calls.length === 1 && [2, 5, 7].includes(i) ? null : R(u))); } });
+    assert.equal(calls.length, 2); assert.deepEqual(calls[1], ['b2', 'b5', 'b7']);
+    assert.ok(outs.every((o, i) => o.result.tag === `b${i}` && !o.individual));
+  }
+  // still missing after the grouped retry (<= 3) -> one single each at 1600 px; a failing single only fails that item
+  {
+    const singles = [], calls = [];
+    const outs = await identifyEntries(mk(4), { settings: {},
+      identifyBatch: async (_, urls) => { calls.push(urls.length); return urls.map((u) => (u === 'b1' || u === 'b3' ? null : R(u))); },
       identify: async (_, u) => { singles.push(u); if (u === 's3') throw new Error('bad'); return R(u); } });
-    assert.deepEqual(singles, ['s1', 's3']);
+    assert.deepEqual(calls, [4, 2]); assert.deepEqual(singles, ['s1', 's3']);
     assert.equal(outs[1].result.tag, 's1'); assert.ok(outs[1].individual);
     assert.equal(outs[3].result, null); assert.equal(outs[3].error.message, 'bad');
   }
-  // batch 429 -> waits then succeeds; progress callback fires per chunk
+  // > 3 still missing after the grouped retry -> no single spam, items flagged skipped
   {
-    const waits = [], chunks = []; let calls = 0;
-    await identifyEntries(mk(13), { settings: {}, sleep: async (ms) => waits.push(ms), identify: async () => null,
-      identifyBatch: async (_, urls) => { if (++calls === 1) throw e429(); return urls.map(R); },
-      onChunk: async (start, outs) => chunks.push([start, outs.length]) });
-    assert.deepEqual(waits, [5000]); assert.deepEqual(chunks, [[0, 12], [12, 1]]);
+    let singles = 0, calls = 0;
+    const outs = await identifyEntries(mk(8), { settings: {}, identify: async () => { singles++; return R('x'); },
+      identifyBatch: async (_, urls) => { calls++; return urls.map((u, i) => (i < 4 ? null : calls === 1 ? R(u) : null)); } });
+    assert.equal(singles, 0); assert.equal(calls, 2);
+    assert.ok(outs.slice(0, 4).every((o) => !o.result && o.error.skipped) && outs.slice(4).every((o) => o.result));
   }
-  // persistent 429: bounded retries, first chunk fails, the remaining chunk is failed without any request, no individual retries
+  // grouped retry that throws -> falls through to singles (<= 3)
   {
-    const waits = []; let batchCalls = 0, singles = 0;
-    const outs = await identifyEntries(mk(14), { settings: {}, sleep: async (ms) => waits.push(ms), identify: async () => { singles++; return R('x'); },
-      identifyBatch: async () => { batchCalls++; throw e429(); } });
-    assert.equal(batchCalls, 4); assert.equal(singles, 0); assert.deepEqual(waits, [5000, 10000, 20000]);
-    assert.ok(outs.length === 14 && outs.every((o) => !o.result && o.error?.status === 429));
+    const singles = []; let calls = 0;
+    const outs = await identifyEntries(mk(3), { settings: {}, identify: async (_, u) => { singles.push(u); return R(u); },
+      identifyBatch: async (_, urls) => { if (++calls === 2) throw new Error('HTTP 500'); return urls.map((u, i) => (i === 0 ? null : R(u))); } });
+    assert.deepEqual(singles, ['s0']); assert.ok(outs[0].individual && outs[0].result);
+  }
+  // progress callback fires per chunk
+  {
+    const chunks = [];
+    await identifyEntries(mk(25), { settings: {}, identify: async () => null, identifyBatch: async (_, urls) => urls.map(R), onChunk: async (start, outs) => chunks.push([start, outs.length]) });
+    assert.deepEqual(chunks, [[0, 13], [13, 12]]);
+  }
+  // fatal (exhausted 429 / daily): remaining chunks fail without any request, no singles, no grouped retry
+  for (const err of [Object.assign(new Error('HTTP 429'), { status: 429 }), Object.assign(new Error('daily'), { status: 429, dailyQuota: true })]) {
+    let batchCalls = 0, singles = 0;
+    const outs = await identifyEntries(mk(40), { settings: {}, identify: async () => { singles++; return R('x'); }, identifyBatch: async () => { batchCalls++; throw err; } });
+    assert.equal(batchCalls, 1); assert.equal(singles, 0);
+    assert.ok(outs.length === 40 && outs.every((o) => !o.result && o.error === err));
   }
   // non-429 batch failure: all of that chunk fail, no individual storm, next chunk still tried
   {
     let batchCalls = 0, singles = 0;
-    const outs = await identifyEntries(mk(13), { settings: {}, sleep: async () => {}, identify: async () => { singles++; return R('x'); },
+    const outs = await identifyEntries(mk(25), { settings: {}, identify: async () => { singles++; return R('x'); },
       identifyBatch: async (_, urls) => { if (++batchCalls === 1) throw new Error('HTTP 500'); return urls.map(R); } });
     assert.equal(singles, 0); assert.equal(batchCalls, 2);
-    assert.ok(outs.slice(0, 12).every((o) => o.error?.message === 'HTTP 500') && outs[12].result);
+    assert.ok(outs.slice(0, 13).every((o) => o.error?.message === 'HTTP 500') && outs[13].result);
   }
   // stability monitor: steady >= holdMs, resets on movement or on a new/lost track
   {
@@ -194,3 +202,207 @@ console.log('unit tests passed');
     assert.equal(d.update([box(1, 55)], 2200), false);
   }
 }
+
+/* ---- limiter: sliding window, FIFO, settings, countdown, 429 parsing / auto-resume ---- */
+{
+  const { RateLimiter, effectiveMax, parseDuration, parseRetryText, parseRetryAfterHeader, quotaError, DEFAULT_MAX, PAID_MAX, DAILY_MSG } = await import('../js/limiter.js');
+  const flush = () => new Promise((r) => setImmediate(r));
+  class Clock { // fake clock + timers
+    constructor() { this.t = 1_000_000; this.timers = []; this.id = 0; }
+    now = () => this.t;
+    setTimer = (fn, ms) => { const id = ++this.id; this.timers.push({ id, at: this.t + ms, fn }); return id; };
+    clearTimer = (id) => { this.timers = this.timers.filter((x) => x.id !== id); };
+    async advance(ms) {
+      const end = this.t + ms;
+      for (;;) {
+        await flush();
+        const next = this.timers.filter((x) => x.at <= end).sort((a, b) => a.at - b.at)[0];
+        if (!next) break;
+        this.timers = this.timers.filter((x) => x !== next); this.t = Math.max(this.t, next.at); next.fn();
+      }
+      this.t = end; await flush();
+    }
+  }
+  const mkLim = (o = {}) => { const c = new Clock(); return { c, l: new RateLimiter({ now: c.now, setTimer: c.setTimer, clearTimer: c.clearTimer, ...o }) }; };
+
+  assert.equal(DEFAULT_MAX, 12); assert.equal(PAID_MAX, 300);
+  assert.equal(effectiveMax({}), 12); assert.equal(effectiveMax({ maxRpm: 5 }), 5); assert.equal(effectiveMax({ maxRpm: 0 }), 12);
+  assert.equal(effectiveMax({ maxRpm: 9999 }), 300); assert.equal(effectiveMax({ maxRpm: 5, paidTier: true }), 300); assert.equal(effectiveMax({ maxRpm: 'x' }), 12);
+
+  // sliding window + FIFO: max 3/min, 5 requests -> 3 immediately, #4 when #1 leaves the window, #5 when #2 does
+  {
+    const { c, l } = mkLim({ max: 3 }); const log = [];
+    for (let i = 1; i <= 5; i++) l.schedule(() => { log.push([i, c.t - 1_000_000]); return i; });
+    await flush();
+    assert.deepEqual(log, [[1, 0], [2, 0], [3, 0]]); assert.equal(l.pending, 2);
+    await c.advance(59_999); assert.equal(log.length, 3);
+    await c.advance(1); assert.deepEqual(log.slice(3), [[4, 60_000], [5, 60_000]]); // the first three left the window together; FIFO order kept
+  }
+  // (cleaner) sliding window with staggered sends
+  {
+    const { c, l } = mkLim({ max: 2 }); const times = [];
+    const send = () => l.schedule(() => times.push(c.t - 1_000_000));
+    send(); await c.advance(10_000); send(); send(); send(); await flush();
+    assert.deepEqual(times, [0, 10_000]); // 3rd and 4th wait
+    await c.advance(50_000); assert.deepEqual(times, [0, 10_000, 60_000]);
+    await c.advance(10_000); assert.deepEqual(times, [0, 10_000, 60_000, 70_000]);
+  }
+  // max can be changed on the fly (paid tier) -> queue drains at once
+  {
+    const { c, l } = mkLim({ max: 1 }); let n = 0;
+    for (let i = 0; i < 5; i++) l.schedule(() => n++);
+    await flush(); assert.equal(n, 1);
+    l.setMax(300); await flush(); assert.equal(n, 5);
+    l.setMax(0); assert.equal(l.max, 12);
+  }
+  // countdown callbacks: every second while waiting, null when nothing waits any more
+  {
+    const calls = []; const { c, l } = mkLim({ max: 1, onWait: (ms) => calls.push(ms === null ? null : Math.ceil(ms / 1000)) });
+    l.schedule(() => 1); l.schedule(() => 2); await flush();
+    assert.deepEqual(calls, [60]);
+    await c.advance(3000); assert.deepEqual(calls.slice(0, 4), [60, 59, 58, 57]);
+    await c.advance(57_000); assert.equal(calls.at(-1), null); assert.equal(l.pending, 0);
+    const n = calls.length; await c.advance(5000); assert.equal(calls.length, n, 'no callbacks once nothing waits');
+  }
+  // errors / results of scheduled jobs propagate
+  {
+    const { l } = mkLim();
+    assert.equal(await l.schedule(async () => 'x'), 'x');
+    await assert.rejects(l.schedule(() => { throw new Error('boom'); }), /boom/);
+  }
+
+  // 429 parsing
+  const MSG = 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-3.5-flash-lite\nPlease retry in 57.42s.';
+  assert.equal(parseRetryText(MSG), 57.42); assert.equal(parseRetryText('nothing'), null);
+  assert.equal(parseDuration('57s'), 57); assert.equal(parseDuration('57.42s'), 57.42); assert.equal(parseDuration('abc'), null);
+  assert.equal(parseDuration({ seconds: 3, nanos: 5e8 }), 3.5);
+  assert.equal(parseRetryAfterHeader('30'), 30);
+  assert.equal(parseRetryAfterHeader('Wed, 21 Oct 2015 07:28:30 GMT', Date.parse('Wed, 21 Oct 2015 07:28:00 GMT')), 30);
+  assert.equal(parseRetryAfterHeader('Wed, 21 Oct 2015 07:28:30 GMT', Date.parse('Thu, 22 Oct 2015 07:28:00 GMT')), 0);
+  assert.equal(parseRetryAfterHeader('garbage'), null);
+  { // exact message text only (no details) -> 57.42 s rounded up + 1 s margin
+    const e = quotaError(429, JSON.stringify({ error: { code: 429, message: MSG, status: 'RESOURCE_EXHAUSTED' } }), null);
+    assert.equal(e.status, 429); assert.equal(e.retryAfterMs, 59_000); assert.equal(e.dailyQuota, false);
+    assert.ok(e.message.startsWith('HTTP 429: You exceeded your current quota'));
+  }
+  { // RetryInfo '57s' wins over text; QuotaFailure id kept
+    const body = { error: { code: 429, message: 'quota', details: [
+      { '@type': 'type.googleapis.com/google.rpc.QuotaFailure', violations: [{ quotaId: 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier' }] },
+      { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '57s' }] } };
+    const e = quotaError(429, JSON.stringify(body), null);
+    assert.equal(e.retryAfterMs, 58_000); assert.equal(e.quotaId, 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier'); assert.equal(e.dailyQuota, false);
+    assert.equal(quotaError(429, JSON.stringify({ error: { message: 'x', details: [{ '@type': 'x.RetryInfo', retryDelay: '57.42s' }] } }), null).retryAfterMs, 59_000);
+  }
+  { // Retry-After header: seconds and HTTP date
+    const h = (v) => ({ get: (k) => (k === 'retry-after' ? v : null) });
+    assert.equal(quotaError(429, '{"error":{"message":"slow down"}}', h('10')).retryAfterMs, 11_000);
+    const date = new Date(Date.now() + 20_000).toUTCString();
+    const ms = quotaError(429, 'plain text body', h(date), Date.now()).retryAfterMs;
+    assert.ok(ms >= 20_000 && ms <= 22_000, `date header -> ${ms}`);
+  }
+  { // no delay anywhere -> null (limiter falls back to exponential backoff); non-429 carries no quota fields
+    assert.equal(quotaError(429, '{"error":{"message":"slow down"}}', null).retryAfterMs, null);
+    const e = quotaError(500, '{"error":{"message":"oops"}}', null); assert.equal(e.status, 500); assert.equal(e.retryAfterMs, undefined);
+  }
+  { // daily detection: quotaId PerDay, or text
+    const d1 = quotaError(429, JSON.stringify({ error: { message: 'x', details: [{ '@type': 'a.QuotaFailure', violations: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier' }] }] } }), null);
+    assert.equal(d1.dailyQuota, true); assert.equal(d1.quotaId, 'GenerateRequestsPerDayPerProjectPerModel-FreeTier');
+    assert.equal(quotaError(429, '{"error":{"message":"Exceeded the daily limit"}}', null).dailyQuota, true);
+    assert.equal(quotaError(429, '{"error":{"message":"limit of 20 requests per day"}}', null).dailyQuota, true);
+  }
+
+  // auto-resume: 429 once with a delay -> queue paused (countdown), then the SAME request is re-sent and delivered
+  {
+    const waits = []; const { c, l } = mkLim({ max: 12, onWait: (ms) => waits.push(ms) });
+    let calls = 0; const sentAt = [];
+    const fn = async () => { sentAt.push(c.t - 1_000_000); if (++calls === 1) throw quotaError(429, JSON.stringify({ error: { message: 'Please retry in 57.42s.' } }), null, c.t); return 'ok'; };
+    let done = null, failed = null;
+    const p1 = l.run(fn).then((r) => (done = r), (e) => (failed = e));
+    const p2 = l.run(async () => 'other'); let p2done = false; p2.then(() => (p2done = true));
+    await c.advance(1); // 1st request fails with 429 -> paused
+    assert.equal(calls, 1); assert.equal(done, null); assert.equal(failed, null);
+    assert.ok(l.waitMs() > 55_000 && l.waitMs() <= 60_000, `paused for ${l.waitMs()}`);
+    assert.ok(waits.length && waits.at(-1) > 55_000, 'countdown started');
+    await c.advance(30_000); assert.equal(calls, 1); assert.equal(done, null);
+    await c.advance(30_000); await c.advance(2_000); // pause (59 s) + window refill (60 s) elapsed
+    await p1; assert.equal(done, 'ok'); assert.equal(failed, null); assert.equal(calls, 2);
+    assert.ok(sentAt[1] >= 59_000, `re-sent at ${sentAt[1]}`);
+    await p2; assert.ok(p2done, 'queued request delivered afterwards (FIFO, re-send goes first)');
+    assert.equal(l.waitMs(), 0); assert.equal(waits.at(-1), null, 'countdown hidden at the end');
+  }
+  // the window is filled on 429: no burst right after the pause
+  {
+    const { c, l } = mkLim({ max: 3 });
+    l.pause(10_000); const times = []; for (let i = 0; i < 4; i++) l.schedule(() => times.push(c.t - 1_000_000));
+    await c.advance(10_000); assert.deepEqual(times, [], 'window still full after the pause (filled with `max` entries)');
+    await c.advance(50_000); assert.equal(times.length, 3); assert.equal(l.pending, 1);
+  }
+  // no delay parsed -> exponential fallback 5 s, 10 s ...; capped at 6 retries, then the 429 is rethrown
+  {
+    const { c, l } = mkLim({ max: 100, windowMs: 1000 }); let calls = 0;
+    const p = l.run(async () => { calls++; throw quotaError(429, '{"error":{"message":"slow"}}', null); }); p.catch(() => {});
+    await c.advance(1); assert.equal(calls, 1); assert.ok(Math.abs(l.waitMs() - 5000) < 5);
+    await c.advance(5000); assert.equal(calls, 2); assert.ok(Math.abs(l.waitMs() - 10_000) < 5);
+    await c.advance(500_000);
+    await assert.rejects(p, (e) => e.status === 429); assert.equal(calls, 7, '1 call + 6 retries');
+  }
+  // daily quota: not retried, clear message, further requests for that key fail fast without being sent
+  {
+    const { c, l } = mkLim(); let calls = 0;
+    const err = () => quotaError(429, JSON.stringify({ error: { message: 'x', details: [{ '@type': 'a.QuotaFailure', violations: [{ quotaId: 'RequestsPerDay-FreeTier' }] }] } }), null);
+    await assert.rejects(l.run(async () => { calls++; throw err(); }, { key: 'm' }), (e) => e.message === DAILY_MSG && e.dailyQuota);
+    assert.equal(calls, 1); assert.equal(l.waitMs(), 0, 'not paused');
+    await assert.rejects(l.run(async () => { calls++; return 'x'; }, { key: 'm' }), (e) => e.message === DAILY_MSG);
+    assert.equal(calls, 1, 'fast-fail, nothing sent');
+    assert.equal(await l.run(async () => 'other model', { key: 'm2' }), 'other model');
+    await c.advance(11 * 60_000); assert.equal(await l.run(async () => 'later', { key: 'm' }), 'later');
+  }
+  // non-429 errors are not retried
+  { const { l } = mkLim(); let calls = 0; await assert.rejects(l.run(async () => { calls++; throw Object.assign(new Error('HTTP 500'), { status: 500 }); })); assert.equal(calls, 1); }
+}
+
+/* ---- llm.js: every provider HTTP call goes through the limiter (fake fetch + fake clock) ---- */
+{
+  const { limiter } = await import('../js/limiter.js');
+  const { identifyBatch, identify, testConnection } = await import('../js/llm.js');
+  const flush = () => new Promise((r) => setImmediate(r));
+  let t = 5_000_000; const timers = [];
+  Object.assign(limiter, { now: () => t, setTimer: (fn, ms) => { timers.push({ at: t + ms, fn }); return timers.length; }, clearTimer: () => {} });
+  limiter.sent = []; limiter.pausedUntil = 0;
+  const advance = async (ms) => { const end = t + ms; for (;;) { await flush(); const i = timers.findIndex((x) => x.at <= end); if (i < 0) break; const [x] = timers.splice(i, 1); t = Math.max(t, x.at); x.fn(); } t = end; await flush(); };
+  const ok = (text) => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }) });
+  const settings = { provider: 'gemini', gemini: { key: 'test-key-not-real', model: 'm' }, maxRpm: 2 };
+  const item = (i) => ({ index: i, is_stamp: true, country: 'X', confidence: 0.5, reasoning: 'r' });
+  const sends = []; let mode = 'ok';
+  globalThis.fetch = async (url, init) => {
+    sends.push(t);
+    if (mode === '429-once') { mode = 'ok'; return { ok: false, status: 429, headers: { get: () => null }, text: async () => JSON.stringify({ error: { code: 429, message: 'Please retry in 57.42s.' } }) }; }
+    return ok(JSON.stringify([item(1)]));
+  };
+  // Max requests per minute = 2: the 3rd request waits for the window
+  const done = []; for (let i = 0; i < 3; i++) identifyBatch(settings, ['data:image/jpeg;base64,AAAA']).then(() => done.push(i));
+  await flush(); await flush(); assert.equal(sends.length, 2); assert.equal(limiter.pending, 1);
+  await advance(60_000); assert.equal(sends.length, 3); assert.deepEqual(done.sort(), [0, 1, 2]);
+  // 429 with a delay: paused, auto re-sent, result delivered, no error
+  sends.length = 0; mode = '429-once'; limiter.setMax(300);
+  let res = null, err = null; identifyBatch({ ...settings, paidTier: true }, ['data:image/jpeg;base64,AAAA']).then((r) => (res = r), (e) => (err = e));
+  await advance(1); assert.equal(sends.length, 1); assert.equal(res, null); assert.ok(limiter.waitMs() > 55_000);
+  await advance(60_000); assert.equal(sends.length, 2); assert.equal(err, null); assert.ok(res && res[0].is_stamp);
+  // paid tier lifts the cap
+  sends.length = 0; const s2 = { ...settings, paidTier: true };
+  for (let i = 0; i < 20; i++) identify(s2, 'data:image/jpeg;base64,AAAA').catch(() => {});
+  await flush(); await flush(); assert.equal(sends.length, 20);
+  // testConnection is excluded from the budget
+  limiter.setMax(1); limiter.sent = [t, t]; sends.length = 0;
+  const tc = testConnection({ ...settings, maxRpm: 1 }).catch(() => 'fail'); await flush(); await flush();
+  assert.equal(sends.length, 1, 'testConnection sent immediately despite a full window');
+  // payload: 20 crops of ~120 KB base64 stay far below Gemini's 20 MB inline limit (real-crop sizes are asserted in the browser tests)
+  const big = 'data:image/jpeg;base64,' + 'A'.repeat(120_000); let body = '';
+  globalThis.fetch = async (u, init) => { body = init.body; return ok('[]'); };
+  limiter.setMax(300); limiter.sent = [];
+  await identifyBatch({ ...settings, paidTier: true }, Array.from({ length: 20 }, () => big));
+  console.log(`      20 x 120 KB crops -> request body ${(body.length / 1e6).toFixed(2)} MB (limit 20 MB)`);
+  assert.ok(body.length < 4_000_000);
+  void tc;
+}
+console.log('limiter / llm tests passed');

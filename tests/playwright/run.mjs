@@ -493,13 +493,14 @@ try {
   /* ---------- 3f. BATCHED identification (mock provider): review "Identify all" ---------- */
   {
     const vp = { width: 412, height: 869 };
-    const newBatchPage = async (file, mockCfg = null) => {
+    const newBatchPage = async (file, mockCfg = null, extra = {}, windowMs = null) => {
       const ctx = await browser.newContext({ ...ctxOpts, viewport: vp }); const page = await ctx.newPage();
       page.on('pageerror', (e) => { console.log('pageerror', e.message); failures++; });
-      await page.addInitScript(() => localStorage.setItem('stampscanner.settings.v1', JSON.stringify({ provider: 'mock', resMigrated: true })));
+      await page.addInitScript((x) => localStorage.setItem('stampscanner.settings.v1', JSON.stringify({ provider: 'mock', resMigrated: true, ...x })), extra);
       await page.goto(`${BASE}/index.html?test=test-images/${file}&nosw`);
       await waitSettled(page);
       await page.evaluate((c) => { window.__mockCalls = []; window.__mockConfig = c; }, mockCfg);
+      if (windowMs) await page.evaluate((w) => window.__stampDebug.setLimiter({ windowMs: w }), windowMs);
       return { ctx, page };
     };
     const dets = (page) => page.evaluate(() => window.__stampDebug.detections);
@@ -520,7 +521,7 @@ try {
       await ctx.close();
     }
 
-    /* B. 17 boxes -> two chunks (12 + 5); per-box values (12 / 40 / 75 EUR by index) match the red / green colouring */
+    /* B. 17 boxes -> ONE request (up to 20 per request); per-box values (12 / 40 / 75 EUR by index) match the red / green colouring */
     {
       const { ctx, page } = await newBatchPage('album-real-sardinia.jpg');
       const before = await dets(page), n = before.length;
@@ -533,49 +534,86 @@ try {
       await allDone(page, n);
       await page.waitForFunction(() => /^Identified \d+ of \d+/.test(document.querySelector('#toast').textContent));
       await page.screenshot({ path: `${SHOTS}/batch-done.png` });
-      const c = await calls(page), want = n > 12 ? [`batch:12`, `batch:${n - 12}`] : [`batch:${n}`];
-      check(n >= 16 && JSON.stringify(c) === JSON.stringify(want), `${n} boxes -> ${want.length} batch requests only [${c.join(', ')}]`);
+      const c = await calls(page), want = [`batch:${n}`];
+      check(n >= 16 && n <= 20 && JSON.stringify(c) === JSON.stringify(want), `${n} boxes -> ${want.length} batch requests only [${c.join(', ')}]`);
       check((await page.textContent('#toast')) === `Identified ${n} of ${n}`, `final toast: "${await page.textContent('#toast')}"`);
       const after = await dets(page), recs = await records(page), byId = new Map(recs.map((r) => [r.id, r]));
       check(recs.length === n, `inventory has ${recs.length} records`);
-      check(new Set(recs.map((r) => r.catalogue_numbers?.michel)).size === Math.min(n, 12), 'records carry the distinct 1-based index of their chunk (michel = index; restarts per request)');
-      // sent order = box order at click time; the mock's index within a chunk j = i % 12 -> value [12, 40, 75][j % 3] (threshold 25: 12 green, 40 / 75 red)
+      check(new Set(recs.map((r) => r.catalogue_numbers?.michel)).size === n, 'records carry the distinct 1-based index of their request (michel = index)');
+      // sent order = box order at click time; the mock's index within the request j = i -> value [12, 40, 75][j % 3] (threshold 25: 12 green, 40 / 75 red)
       let colourOk = 0, mapOk = 0;
       before.forEach((b, i) => {
         const a = after.find((d) => d.id === b.id), r = a && byId.get(a.recordId);
-        if (r && r.catalogue_numbers.michel === String((i % 12) + 1)) mapOk++;
-        if (a && a.state === ((i % 12) % 3 === 0 ? 'known' : 'valuable')) colourOk++;
+        if (r && r.catalogue_numbers.michel === String(i + 1)) mapOk++;
+        if (a && a.state === (i % 3 === 0 ? 'known' : 'valuable')) colourOk++;
       });
       check(mapOk === n, `record index matches the box it was sent for (${mapOk}/${n})`);
       check(colourOk === n, `red/green colouring matches the per-box values (${colourOk}/${n})`);
       check(recs.every((r) => r.thumb.startsWith('data:image/jpeg') && r.thumbSm), 'records have thumbnails');
       const lb = await page.evaluate(() => window.__stampDebug.lastBatch);
-      check(lb && lb.crops.every(([w, h]) => Math.max(w, h) <= 768), `batch crops are <= 768 px (${lb && Math.max(...lb.crops.flat())} max edge)`);
+      check(lb && lb.crops.every(([w, h]) => Math.max(w, h) <= (n > 12 ? 704 : 768)), `batch crops are <= ${n > 12 ? 704 : 768} px (${lb && Math.max(...lb.crops.flat())} max edge)`);
       await ctx.close();
     }
 
-    /* C. batch answer without index 3 -> exactly ONE individual retry request; that box still gets identified */
+    /* C. batch answer without index 3 -> exactly ONE grouped retry (batch of 1); that box still gets identified */
     {
       const { ctx, page } = await newBatchPage('album-light-perforated.jpg', { drop: [3] });
       const n = (await dets(page)).length;
       await page.click('#btnIdAll');
       await allDone(page, n);
       const c = await calls(page);
-      check(JSON.stringify(c) === JSON.stringify([`batch:${n}`, 'single:1']), `missing index -> one individual retry [${c.join(', ')}]`);
+      check(JSON.stringify(c) === JSON.stringify([`batch:${n}`, 'batch:1']), `missing index -> one grouped retry [${c.join(', ')}]`);
       const lb = await page.evaluate(() => window.__stampDebug.lastBatch);
       check((await records(page)).length === n && lb.sent === n, 'all boxes identified after the retry');
       await ctx.close();
     }
 
-    /* D. HTTP 429: rate-limit toast, backoff, then success (one more batch request) */
+    /* D. HTTP 429 (server says "Please retry in 1s"): countdown shown, automatic re-send, success, no failure toast */
     {
-      const { ctx, page } = await newBatchPage('album-light-perforated.jpg', { status429: 1 });
+      const { ctx, page } = await newBatchPage('album-light-perforated.jpg', { status429: 1, retryDelaySec: 1 }, {}, 2500);
       const n = (await dets(page)).length;
       await page.click('#btnIdAll');
-      await page.waitForFunction(() => (window.__toasts || []).some((m) => m.startsWith('Rate limit reached (free Gemini tier')), null, { timeout: 10000 });
+      await page.waitForFunction(() => (window.__quotaTexts || []).some((m) => /^Waiting for quota \(\d+ s\)…$/.test(m)), null, { timeout: 10000 });
       await allDone(page, n);
       const c = await calls(page);
-      check(JSON.stringify(c) === JSON.stringify([`batch:${n}`, `batch:${n}`]), `429 -> backoff -> retry succeeds [${c.join(', ')}]`);
+      check(JSON.stringify(c) === JSON.stringify([`batch:${n}`, `batch:${n}`]), `429 -> countdown -> automatic re-send succeeds [${c.join(', ')}]`);
+      check(!(await page.evaluate(() => window.__toasts)).some((m) => /failed/i.test(m)), 'no failure toast for a per-minute 429');
+      await page.waitForFunction(() => document.querySelector('#quotaWait').hidden);
+      await ctx.close();
+    }
+
+    /* F. review mode, 25 boxes, Auto-ID ON, mock 429 (with retry-in text) on the 2nd request -> balanced 13+12, countdown, all identified */
+    {
+      const { ctx, page } = await newBatchPage('album-real-sardinia.jpg', { status429On: [2], retryDelaySec: 2 }, { autoId: true }, 3500);
+      const src = await page.evaluate(() => window.__stampDebug.source());
+      for (let k = 0; (await dets(page)).length < 25 && k < 40; k++) { // top up with manual boxes (small cells along the left/right margins)
+        const col = k % 8, row = Math.floor(k / 8), w = src.w, h = src.h, x = w * (0.01 + col * 0.03), y = h * (0.005 + row * 0.012);
+        const before = (await dets(page)).length;
+        await page.evaluate(([q]) => window.__stampDebug.addManualBox(q), [[[x, y], [x + w * 0.025, y], [x + w * 0.025, y + h * 0.01], [x, y + h * 0.01]]]);
+        await page.waitForFunction((b) => window.__stampDebug.detections.length > b, before, { timeout: 5000 }).catch(() => {});
+      }
+      const n = (await dets(page)).length;
+      check(n === 25, `review scenario has ${n} boxes`);
+      await page.click('#btnIdAll');
+      check(await page.isDisabled('#btnIdAll'), '"Identify all" disabled while running');
+      await page.evaluate(() => window.__stampDebug.enqueueAll()); // a second press must not duplicate anything
+      await page.waitForFunction(() => (window.__quotaTexts || []).some((m) => /^Waiting for quota \(\d+ s\)…$/.test(m)), null, { timeout: 15000 });
+      check(await page.isVisible('#quotaWait') && /^Waiting for quota \(\d+ s\)…$/.test(await page.textContent('#quotaWait')), 'countdown element visible: ' + (await page.textContent('#quotaWait')));
+      await page.screenshot({ path: `${SHOTS}/quota-waiting.png` });
+      await allDone(page, n);
+      const c = await calls(page);
+      check(JSON.stringify(c) === JSON.stringify(['batch:13', 'batch:12', 'batch:12']), `25 boxes -> 13 + 12 (+ re-send of the 429'd request) [${c.join(', ')}]`);
+      check((await records(page)).length === n, 'all 25 identified (inventory has 25 records)');
+      const toasts = await page.evaluate(() => window.__toasts);
+      check(!toasts.some((m) => /failed/i.test(m)), 'no hard-failure toast');
+      await page.waitForFunction(() => document.querySelector('#quotaWait').hidden);
+      await page.waitForTimeout(1500);
+      check((await calls(page)).length === 3, 'live Auto-ID did not fire during review');
+      const lb = await page.evaluate(() => window.__stampDebug.lastBatch);
+      const bytes = lb.bytes, chunk13 = bytes.slice(0, 13).reduce((a, b) => a + b, 0);
+      console.log(`      payload: first chunk (13 crops <= 704 px) ${(chunk13 / 1e6).toFixed(2)} MB base64 -> 20 crops ~ ${(chunk13 / 13 * 20 / 1e6).toFixed(2)} MB`);
+      check(chunk13 / 13 * 20 < 4e6, '20 crops stay under ~4 MB base64 (Gemini inline limit: 20 MB)');
+      check(lb.crops.every(([w, h]) => Math.max(w, h) <= 704) && JSON.stringify(lb.chunks) === '[13,12]', `25 boxes: chunks ${JSON.stringify(lb.chunks)}, crops <= 704 px`);
       await ctx.close();
     }
 

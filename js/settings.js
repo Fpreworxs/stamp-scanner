@@ -12,6 +12,8 @@ export const DEFAULTS = {
   compare: 'high', // 'high' (upper estimate) | 'mid'
   hashDist: 10,    // recognition-memory max combined Hamming distance (0..64)
   autoId: false,
+  maxRpm: 12,          // client-side request budget per minute (Gemini free tier: 15)
+  paidTier: false,     // lifts the budget to 300 requests/min
   sharpCapture: true,  // best-of-3 frames + full-resolution still for identification crops
   videoRes: 'auto',    // 'auto' (highest keeping >=15 fps) | '720p' | '1080p' | 'max'; stills use ImageCapture
 };
@@ -48,6 +50,7 @@ export function initSettingsUI(onChange = () => {}) {
     el('setBaseUrl').value = s.openai.baseUrl; el('setModel').value = s.openai.model; el('setOpenaiKey').value = s.openai.key;
     el('setVideoRes').value = s.videoRes; el('setSharp').checked = s.sharpCapture;
     el('setThreshold').value = s.thresholdEur; el('setCompare').value = s.compare; el('setHashDist').value = s.hashDist;
+    el('setMaxRpm').value = s.maxRpm; el('setPaid').checked = s.paidTier; el('setMaxRpm').disabled = s.paidTier;
     showProvider(); syncPreset();
   };
   const commit = () => { saveSettings(); onChange(); };
@@ -62,6 +65,8 @@ export function initSettingsUI(onChange = () => {}) {
   on('setThreshold', (v) => (s.thresholdEur = Math.max(0, parseFloat(v) || 0)));
   on('setVideoRes', (v) => (s.videoRes = v));
   el('setSharp').addEventListener('change', () => { s.sharpCapture = el('setSharp').checked; commit(); });
+  on('setMaxRpm', (v) => (s.maxRpm = Math.min(300, Math.max(1, parseInt(v, 10) || DEFAULTS.maxRpm))));
+  el('setPaid').addEventListener('change', () => { s.paidTier = el('setPaid').checked; el('setMaxRpm').disabled = s.paidTier; commit(); });
   on('setCompare', (v) => (s.compare = v));
   on('setHashDist', (v) => (s.hashDist = Math.min(32, Math.max(0, parseInt(v, 10) || 0))));
   el('setPreset').addEventListener('change', () => {

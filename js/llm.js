@@ -1,5 +1,6 @@
 // Vision-LLM identification: Gemini, OpenAI-compatible chat completions, and a mock provider.
 import { toNum } from './util.js';
+import { limiter, effectiveMax, quotaError } from './limiter.js';
 
 export const PROMPT = `You are an expert philatelist with deep knowledge of classic European stamps (especially the Italian states: Sardinia, Lombardy-Venetia, Tuscany, Naples, Two Sicilies, Papal States, Modena, Parma, Romagna) and of world stamps, with access to the Michel, Stanley Gibbons (SG) and Scott catalogues.
 
@@ -72,17 +73,18 @@ export function normalizeResult(r) {
 
 /* ---------- providers ---------- */
 
-async function http(url, init, timeoutMs = 90000) {
+// Every provider HTTP call goes through the shared limiter (sliding-window budget, FIFO, automatic 429 pause + re-send).
+// `free` (testConnection only) bypasses the budget.
+function http(url, init, free = false, timeoutMs = 90000) {
+  return free ? rawHttp(url, init, timeoutMs) : limiter.run(() => rawHttp(url, init, timeoutMs), { key: url });
+}
+async function rawHttp(url, init, timeoutMs) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
     const res = await fetch(url, { ...init, signal: ac.signal });
     const body = await res.text();
-    if (!res.ok) {
-      let msg = body.slice(0, 300);
-      try { const j = JSON.parse(body); msg = j.error?.message || j.message || msg; } catch { /* keep raw */ }
-      const err = new Error(`HTTP ${res.status}: ${msg}`); err.status = res.status; throw err;
-    }
+    if (!res.ok) throw quotaError(res.status, body, res.headers);
     return JSON.parse(body);
   } catch (e) {
     if (e.name === 'AbortError') throw new Error('Request timed out');
@@ -91,26 +93,26 @@ async function http(url, init, timeoutMs = 90000) {
 }
 
 // Provider calls take `parts`: [{ text } | { image: <JPEG data URL> }] in order, so single and batched requests share one path.
-async function callGemini(cfg, parts, gen = {}) {
+async function callGemini(cfg, parts, gen = {}, free = false) {
   const model = cfg.model || 'gemini-3.5-flash-lite';
   const gp = parts.map((p) => (p.image ? { inline_data: { mime_type: 'image/jpeg', data: p.image.split(',')[1] } } : { text: p.text }));
   const data = await http(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.key },
     body: JSON.stringify({ contents: [{ role: 'user', parts: gp }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2, ...gen } }),
-  });
+  }, free);
   const cand = data.candidates?.[0];
   if (!cand) throw new Error('Gemini returned no candidates' + (data.promptFeedback?.blockReason ? ` (${data.promptFeedback.blockReason})` : ''));
   return (cand.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('');
 }
 
-async function callOpenAI(cfg, parts) {
+async function callOpenAI(cfg, parts, free = false) {
   const base = (cfg.baseUrl || 'https://api.x.ai/v1').replace(/\/+$/, '');
   const content = parts.map((p) => (p.image ? { type: 'image_url', image_url: { url: p.image } } : { type: 'text', text: p.text }));
   const body = { model: cfg.model, messages: [{ role: 'user', content }], response_format: { type: 'json_object' } };
   const send = (b) => http(`${base}/chat/completions`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.key}` }, body: JSON.stringify(b),
-  });
+  }, free);
   let data;
   try { data = await send(body); }
   catch (e) { // some endpoints/models reject response_format: retry once without it
@@ -121,15 +123,25 @@ async function callOpenAI(cfg, parts) {
   return Array.isArray(c) ? c.map((p) => p.text || '').join('') : c;
 }
 
-/* Mock provider. Test hooks: globalThis.__mockCalls (log of calls) and globalThis.__mockConfig = { drop: [1-based indices left out
-   of a batch answer], failBatch: true, status429: n (first n calls throw HTTP 429) }. */
-let mockCount = 0;
+/* Mock provider. Test hooks: globalThis.__mockCalls (log of calls, written when a request is SENT) and globalThis.__mockConfig =
+   { drop: [1-based indices left out of a batch answer], failBatch: true, status429: n (first n calls throw HTTP 429),
+     status429On: [k, ...] (the k-th call, 1-based, throws 429), retryDelaySec: n (429 text/RetryInfo carries this delay), daily429: true }. */
+let mockCount = 0, mockCallNo = 0;
 const mockLog = (e) => (globalThis.__mockCalls ||= []).push({ ...e, ts: Date.now() });
 const mockCfg = () => globalThis.__mockConfig || {};
+function mock429(c) {
+  const sec = c.retryDelaySec;
+  const body = c.daily429
+    ? { error: { code: 429, message: 'You exceeded your current quota (mock, daily).', details: [{ '@type': 'type.googleapis.com/google.rpc.QuotaFailure', violations: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier' }] }] } }
+    : { error: { code: 429, message: 'You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: mock'
+        + (sec != null ? ` Please retry in ${sec}s.` : ''), details: sec != null ? [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: `${Math.ceil(sec)}s` }] : [] } };
+  return quotaError(429, JSON.stringify(body), null);
+}
 async function mockGate() {
+  const c = mockCfg(), no = ++mockCallNo;
   await new Promise((r) => setTimeout(r, 700));
-  const c = mockCfg();
-  if (c.status429 > 0) { c.status429--; const e = new Error('HTTP 429: mock rate limit'); e.status = 429; throw e; }
+  if (c.status429 > 0) { c.status429--; throw mock429(c); }
+  if ((c.status429On || []).includes(no) || c.daily429) throw mock429(c);
   mockCount++;
 }
 const MOCK_VALUES = [12, 40, 75];
@@ -142,12 +154,12 @@ function mockItem(i, tag) {
     value_eur_low: Math.round(hi * 0.6), value_eur_high: hi, confidence: 0.9, reasoning: `Mock provider response #${mockCount} - not a real identification.`,
   };
 }
-async function callMock() {
+const callMock = () => limiter.run(async () => {
   mockLog({ kind: 'single', n: 1 });
   await mockGate();
   return JSON.stringify({ ...mockItem(1, 'single'), value_eur_low: 25, value_eur_high: 40 });
-}
-async function callMockBatch(n) {
+}, { key: 'mock' });
+const callMockBatch = (n) => limiter.run(async () => {
   mockLog({ kind: 'batch', n });
   await mockGate();
   const c = mockCfg();
@@ -158,7 +170,7 @@ async function callMockBatch(n) {
     if (!drop.has(i + 1)) items.push({ index: i + 1, ...mockItem(i, 'batch') });
   }
   return JSON.stringify(items);
-}
+}, { key: 'mock' });
 
 /**
  * Identify a stamp image.
@@ -257,16 +269,20 @@ export async function identifyBatch(settings, imageDataUrls) {
   return parseBatchResponse(await runProvider(settings, parts, { batch: n }), n);
 }
 
-async function runProvider(settings, parts, { batch = 0 } = {}) {
+function runProvider(settings, parts, opts = {}) {
+  limiter.setMax(effectiveMax(settings)); // 'Max requests per minute' / 'Paid tier' apply to every path
+  return dispatch(settings, parts, opts);
+}
+async function dispatch(settings, parts, { batch = 0, free = false } = {}) {
   switch (settings.provider) {
     case 'gemini':
       if (!settings.gemini.key) throw new Error('Set your Gemini API key in Settings');
-      return callGemini(settings.gemini, parts, batch ? { responseSchema: BATCH_SCHEMA } : {});
+      return callGemini(settings.gemini, parts, batch ? { responseSchema: BATCH_SCHEMA } : {}, free);
     case 'openai': {
       if (!settings.openai.key) throw new Error('Set your API key in Settings');
       const cfg = { ...settings.openai, key: settings.openai.keys?.[settings.openai.baseUrl] ?? settings.openai.key };
       if (batch) parts = [{ text: parts[0].text + '\nReturn a JSON object {"stamps": [ ...one object per stamp as described above... ]}.' }, ...parts.slice(1)];
-      return callOpenAI(cfg, parts);
+      return callOpenAI(cfg, parts, free);
     }
     case 'mock': return batch ? callMockBatch(batch) : callMock();
     default: throw new Error('Unknown provider');
@@ -276,7 +292,7 @@ async function runProvider(settings, parts, { batch = 0 } = {}) {
 /** Cheap text-only request to validate key / endpoint / model. */
 export async function testConnection(settings) {
   if (settings.provider === 'mock') return 'Mock provider OK';
-  const raw = await runProvider(settings, [{ text: 'Reply with the JSON object {"ok": true} and nothing else.' }]);
+  const raw = await dispatch(settings, [{ text: 'Reply with the JSON object {"ok": true} and nothing else.' }], { free: true });
   const j = parseJsonLoose(raw);
   return j.ok ? 'Connection OK' : `Reply received: ${JSON.stringify(j).slice(0, 80)}`;
 }

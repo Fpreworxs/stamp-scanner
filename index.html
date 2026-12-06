@@ -127,6 +127,11 @@
       </div>
       <p class="small">Keys are stored only in this browser (localStorage) and are sent only to the provider you selected.</p>
 
+      <h3>Request budget</h3>
+      <label>Max requests per minute <input id="setMaxRpm" type="number" min="1" max="300" step="1" inputmode="numeric"></label>
+      <label class="check"><input id="setPaid" type="checkbox"> Paid tier (lifts the limit to 300 requests/min)</label>
+      <p class="small">All identification requests share this budget (Gemini free tier: 15/min). Extra requests wait in a queue ("Waiting for quota…").</p>
+
       <h3>Overlay</h3>
       <label>Highlight in red above (EUR) <input id="setThreshold" type="number" min="0" step="1" inputmode="decimal"></label>
       <label>Compare using
@@ -165,6 +170,7 @@
   </section>
 
   <div id="toast" hidden></div>
+  <div id="quotaWait" hidden></div>
   <script type="module" src="js/main.js"></script>
 </body>
 </html>

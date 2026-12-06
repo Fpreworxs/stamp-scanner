@@ -12,7 +12,8 @@ import { drawOverlay, styleFor } from './overlay.js';
 import { cropQuad, canvasToJpegDataUrl, thumbnail, hashCrop, decodeImage } from './crop.js';
 import { computeHashes } from './phash.js';
 import { identify, identifyBatch } from './llm.js';
-import { BATCH_EDGE, SINGLE_EDGE, STABLE_MS, COOLDOWN_MS, RATE_LIMIT_MSG, StabilityMonitor, identifyEntries } from './batch.js';
+import { batchEdgeFor, SINGLE_EDGE, COOLDOWN_MS, StabilityMonitor, identifyEntries } from './batch.js';
+import { limiter } from './limiter.js';
 import { memory } from './memory.js';
 import { dbPut } from './db.js';
 import { settings, saveSettings, initSettingsUI } from './settings.js';
@@ -36,7 +37,8 @@ const debug = (window.__stampDebug = { detections: [], fps: 0, ready: false, raw
   setZoom: (z, ax, ay) => setZoom(z, ax, ay), getZoom: () => ({ zoom: getZoom(), mode: optical() ? 'optical' : 'digital', label: $('#zoomLabel').textContent }),
   setGap: (ms) => { AUTO_GAP_MS = ms; },
   setBatchTiming: ({ stableMs, cooldownMs }) => { if (stableMs != null) { stability.holdMs = stableMs; } if (cooldownMs != null) COOLDOWN = cooldownMs; },
-  addManualBox: (quad) => { const t = tracker.addManual(quad); tracks = tracker.visible(); return t.id; }, attempted: () => [...attempted], source: () => (src ? { kind: src.kind, w: src.w, h: src.h } : null), enqueueAll: () => identifyAll() });
+  addManualBox: (quad) => { const t = tracker.addManual(quad); tracks = tracker.visible(); return t.id; }, attempted: () => [...attempted], source: () => (src ? { kind: src.kind, w: src.w, h: src.h } : null), enqueueAll: () => identifyAll(),
+  setLimiter: ({ windowMs }) => { if (windowMs != null) limiter.windowMs = windowMs; }, limiterState: () => ({ pending: limiter.pending, waitMs: limiter.waitMs(), sent: limiter.sent.length }) });
 
 /* ---------------- source handling ---------------- */
 function setLoading(text) { $('#loading').hidden = !text; if (text) $('#loadingText').textContent = text; }
@@ -48,8 +50,11 @@ async function ensureDetector() {
   try { await detector.ready; } catch (e) { detector = null; throw e; } finally { setLoading(null); }
 }
 
+let prevLive = null;
 function setSource(s) {
-  src = s; tracker.reset(); tracks = []; stillRuns = 0; attempted.clear(); failedBoxes = []; stability.reset();
+  src = s; tracker.reset(); tracks = []; stillRuns = 0; attempted.clear(); if (s.kind !== 'camera' || !prevLive || prevLive.w !== s.w || prevLive.h !== s.h) failedBoxes = []; // boxes that failed in a live batch stay excluded after a review round trip
+  if (s.kind === 'camera') prevLive = { w: s.w, h: s.h };
+  stability.reset();
   view.maxZoom = s.kind === 'still' ? MAX_STILL_ZOOM : MAX_DIGITAL_ZOOM;
   view.setSource(s.w, s.h, s.kind === 'camera' ? 'cover' : 'contain');
   view.resetZoom(); // digital zoom never survives a new source / stream restart
@@ -316,19 +321,19 @@ async function identifyTrack(t) {
 }
 
 /* ---------------- batched identification (Auto-ID + "Identify all") ---------------- */
-// One request per chunk of <= 12 crops (768 px), strictly one batch in flight; missing items are retried individually at 1600 px,
-// HTTP 429 is backed off (see batch.js). Live Auto-ID waits for a steady scene, never refires for the same tracks and keeps a cooldown.
+// Balanced chunks of <= 20 crops (704/768 px), strictly one batch in flight; missing items are retried together as one smaller batch,
+// then (<= 3) individually at 1600 px. All requests are paced by the shared limiter; HTTP 429 pauses + resumes there (see limiter.js). Live Auto-ID waits for a steady scene, never refires for the same tracks and keeps a cooldown.
 const isPending = (t) => t.idState === 'queued' || t.idState === 'running';
 const stability = new StabilityMonitor();
 const attempted = new Set();   // track ids already sent by Auto-ID (a failed track is only retried by a manual tap)
 let failedBoxes = [];          // boxes of failed Auto-ID attempts (a re-created track on the same spot is not retried either), expire after 60 s
-let COOLDOWN = COOLDOWN_MS, nextBatchAt = 0, batchChain = Promise.resolve(), batchJobs = 0;
+let COOLDOWN = COOLDOWN_MS, nextBatchAt = 0, autoBlockedUntil = 0, batchChain = Promise.resolve(), batchJobs = 0;
 const plural = (n) => `${n} stamp${n === 1 ? '' : 's'}`;
 
 function autoBatchTick() {
   const now = performance.now();
-  if (!settings.autoId || src?.kind !== 'camera') { stability.reset(); return; }
-  if (!stability.update(tracks, now) || batchJobs || now < nextBatchAt) return;
+  if (!settings.autoId || src?.kind !== 'camera') { stability.reset(); return; } // never in review mode: 'Identify all' is the only path there
+  if (!stability.update(tracks, now) || batchJobs || limiter.pending || now < nextBatchAt || now < autoBlockedUntil) return; // a queued / in-flight batch (or waiting request) blocks Auto-ID
   failedBoxes = failedBoxes.filter((f) => f.until > now);
   const cand = tracks.filter((t) => t.looked && !t.recordId && !isPending(t) && !attempted.has(t.id)
     && !failedBoxes.some((f) => iou(f.bbox, t.bbox) >= 0.6));
@@ -344,11 +349,11 @@ function identifyBatchTracks(list) {
   const cur = src;
   for (const t of list) { t.idState = 'queued'; t.notStamp = false; t.manual = false; }
   toast(`Identifying ${plural(list.length)}…`, 0);
-  batchJobs++;
+  batchJobs++; updateIdAllButton();
   const job = batchChain.then(() => runBatchJob(list, cur)).catch((e) => {
     console.error(e); list.forEach((t) => { if (isPending(t)) t.idState = 'error'; });
     toast('Identification failed: ' + (e.message || e), 6000);
-  }).finally(() => { batchJobs--; nextBatchAt = performance.now() + COOLDOWN; });
+  }).finally(() => { batchJobs--; nextBatchAt = performance.now() + COOLDOWN; updateIdAllButton(); });
   batchChain = job;
   return job;
 }
@@ -375,7 +380,7 @@ async function gatherEntries(list, cur) {
       } catch (e) { console.warn('takePhoto failed, batch crops come from the video frame:', e.message || e); bmp = null; }
     }
   }
-  const entries = [];
+  const entries = [], edge = batchEdgeFor(list.length);
   for (const t of list) {
     if (src !== cur || !tracker.tracks.includes(t) || t.recordId) continue; // disappeared meanwhile
     let source = cur.kind === 'camera' ? frame : pix(), quad = quads.get(t), from = cur.kind === 'camera' ? 'video' : 'still';
@@ -386,7 +391,7 @@ async function gatherEntries(list, cur) {
     const hashes = computeHashes(hashCrop(source, quad)); // same normalisation as the live lookups
     const m = memory.match(hashes, settings.hashDist);
     if (m) { t.recordId = m.record.id; t.idState = 'done'; t.fromMemory = true; entries.push({ t, memory: true }); continue; }
-    const canvas = cropQuad(source, quad, { pad: 0.04, maxEdge: BATCH_EDGE });
+    const canvas = cropQuad(source, quad, { pad: 0.04, maxEdge: edge });
     let single = null;
     entries.push({ t, hashes, canvas, from, batchUrl: canvasToJpegDataUrl(canvas, 0.85),
       single: () => (single ||= cropQuad(source, quad, { pad: 0.04, maxEdge: SINGLE_EDGE })),
@@ -408,17 +413,19 @@ async function runBatchJob(list, cur) {
     drop(); // tracks that vanished / were not gathered return to unidentified
     entries.forEach((e) => { e.t.idState = 'running'; });
     debug.lastBatch = { requested: total, sent: entries.length, fromMemory: memHits, sources: entries.map((e) => e.from), crops: entries.map((e) => [e.canvas.width, e.canvas.height]) };
-    let ok = memHits, failed = 0, firstError = '', done = 0;
+    let ok = memHits, failed = 0, skipped = 0, firstError = '', done = 0, daily = null;
     if (entries.length) {
       const meta = { provider: settings.provider, model: settings.provider === 'gemini' ? settings.gemini.model : settings.openai.model };
+      const sizes = [];
+      debug.lastBatch.bytes = entries.map((e) => e.batchUrl.length); // base64 payload of each crop
       await identifyEntries(entries, {
         settings, identifyBatch, identify,
-        sleep: async (ms) => { await sleep(ms); toast(progress, 0); },
-        onRateLimit: ({ delayMs }) => toast(RATE_LIMIT_MSG, delayMs),
         onChunk: async (start, outs) => {
+          sizes.push(outs.length); debug.lastBatch.chunks = sizes.slice();
           for (let i = 0; i < outs.length; i++) {
             const e = entries[start + i], out = outs[i], t = e.t;
             try {
+              if (out.error?.dailyQuota) { daily = out.error; t.idState = 'none'; continue; } // reset to unidentified, one clear message below
               if (out.error || !out.result) throw out.error || new Error('no answer');
               if (!out.result.is_stamp) { t.idState = 'error'; t.notStamp = true; failed++; continue; }
               const cv = out.individual ? e.single() : e.canvas;
@@ -426,7 +433,7 @@ async function runBatchJob(list, cur) {
               await dbPut(rec); memory.set(rec);
               t.recordId = rec.id; t.idState = 'done'; ok++;
             } catch (err) {
-              t.idState = 'error'; failed++; firstError ||= err.message || String(err);
+              t.idState = 'error'; failed++; if (err.skipped) skipped++; else firstError ||= err.message || String(err);
               if (cur.kind === 'camera') failedBoxes.push({ bbox: { ...t.bbox }, until: performance.now() + 60000 });
               console.warn('identification failed:', err);
             }
@@ -436,12 +443,15 @@ async function runBatchJob(list, cur) {
         },
       });
     }
-    toast(`Identified ${ok} of ${total}${failed ? ` (${failed} failed${firstError ? ': ' + firstError.slice(0, 120) : ''} - tap a box to retry)` : ''}`, failed ? 7000 : 4000);
+    if (daily) { autoBlockedUntil = performance.now() + 10 * 60000; toast(daily.message, 9000); }
+    else if (skipped && skipped === failed) toast(`${skipped} stamps could not be identified - tap them individually`, 7000);
+    else toast(`Identified ${ok} of ${total}${failed ? ` (${failed} failed${firstError ? ': ' + firstError.slice(0, 120) : ''} - tap a box to retry)` : ''}`, failed ? 7000 : 4000);
   } finally { bmp?.close?.(); drop(); }
 }
 
-/** Review mode "Identify all": every box that is not yet identified, as batches of up to 12. */
+/** Review mode "Identify all": every box that is not yet identified, as balanced batches of up to 20. */
 function identifyAll() {
+  if (batchJobs && src?.kind === 'still') return 0; // already running: no duplicate runs
   const list = tracks.filter((t) => !recordOf(t) && !isPending(t));
   if (list.length) identifyBatchTracks(list);
   else toast(tracks.length ? 'All boxes are already identified' : 'No boxes to identify - long-press a stamp to add one');
@@ -466,8 +476,22 @@ setInterval(() => {
   if (!src) return;
   const boxes = `${tracks.length} box${tracks.length === 1 ? '' : 'es'}`;
   $('#hud').textContent = src.kind === 'still' ? `${boxes} · ${src.w}×${src.h} still · ${zoomLabel()}` : `${fps.toFixed(0)} fps · ${boxes} · ${src.w}×${src.h} · ${zoomLabel()}`;
-  if (src.kind === 'still') $('#btnIdAll').textContent = `Identify all${tracks.length ? ` (${pendingCount()})` : ''}`;
+  updateIdAllButton();
 }, 250);
+function updateIdAllButton() {
+  if (src?.kind !== 'still') return;
+  const b = $('#btnIdAll');
+  b.textContent = `Identify all${tracks.length ? ` (${pendingCount()})` : ''}`; b.disabled = batchJobs > 0;
+}
+
+/* Waiting-for-quota countdown (limiter queue paused by the client budget or an HTTP 429 retry delay) */
+limiter.onWait = (ms) => {
+  const el = $('#quotaWait');
+  if (ms === null) { el.hidden = true; return; }
+  const text = `Waiting for quota (${Math.ceil(ms / 1000)} s)…`;
+  if (el.textContent !== text) (window.__quotaTexts ||= []).push(text);
+  el.textContent = text; el.hidden = false;
+};
 
 /* ---------------- interaction ---------------- */
 /* ---------------- zoom (optical via the track, else digital) ---------------- */
