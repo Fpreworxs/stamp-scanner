@@ -33,7 +33,7 @@ export function renderInventory() {
   $('#invTotal').innerHTML = `<b>${all.length}</b> stamp${all.length === 1 ? '' : 's'} · estimated total <b>${fmtEur((lo + hi) / 2)}</b> (${fmtEur(lo)}–${fmtEur(hi)}) · AI estimates`;
   $('#invList').innerHTML = list.length ? list.map((r) => {
     const v = valueFor(r, settings.compare);
-    return `<li data-id="${r.id}"><img src="${esc(r.thumb || '')}" alt=""><div class="t"><b>${esc(titleOf(r))}</b>
+    return `<li data-id="${r.id}"><img src="${esc(r.thumbSm || r.thumb || '')}" alt="" loading="lazy" decoding="async"><div class="t"><b>${esc(titleOf(r))}</b>
       <span>${esc([r.face_value, r.colour, r.condition].filter(Boolean).join(' · '))}</span></div>
       <div class="v ${v !== null && v > settings.thresholdEur ? 'hi' : ''}">${esc(fmtRange(r))}</div></li>`;
   }).join('') : `<li class="empty">${all.length ? 'No matches.' : 'No stamps yet. Tap a box on the camera view to identify one.'}</li>`;

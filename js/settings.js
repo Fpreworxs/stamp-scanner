@@ -13,7 +13,7 @@ export const DEFAULTS = {
   hashDist: 10,    // recognition-memory max combined Hamming distance (0..64)
   autoId: false,
   sharpCapture: true,  // best-of-3 frames + full-resolution still for identification crops
-  videoRes: '1080p',   // '720p' | '1080p' | '4k' (live view; stills use ImageCapture)
+  videoRes: 'auto',    // 'auto' (highest keeping >=15 fps) | '720p' | '1080p' | 'max'; stills use ImageCapture
 };
 const PRESET_URLS = { xai: 'https://api.x.ai/v1', openai: 'https://api.openai.com/v1', openrouter: 'https://openrouter.ai/api/v1' };
 
@@ -24,6 +24,9 @@ function merge(base, over) {
 }
 export const settings = merge(structuredClone(DEFAULTS), JSON.parse(localStorage.getItem(KEY) || '{}'));
 export const saveSettings = () => localStorage.setItem(KEY, JSON.stringify(settings));
+// Migrate video resolution: '4k' became 'max'; the old default '1080p' (never a deliberate choice) became 'auto'.
+if (settings.videoRes === '4k') settings.videoRes = 'max';
+if (!settings.resMigrated) { if (settings.videoRes === '1080p') settings.videoRes = 'auto'; settings.resMigrated = true; saveSettings(); }
 // Migrate models Google no longer offers to new keys.
 if (['gemini-2.5-flash', 'gemini-2.5-flash-lite', ''].includes(settings.gemini.model)) { settings.gemini.model = DEFAULTS.gemini.model; saveSettings(); }
 

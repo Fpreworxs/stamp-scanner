@@ -1,6 +1,7 @@
 // Pure-function tests (no browser): node tests/unit.test.mjs
 import assert from 'node:assert';
 import { View } from '../js/view.js';
+import { candidateSizes, pickLargestAtFps, autoSelect } from '../js/resolution.js';
 import { laplacianVariance, rgbaToGray, mapQuadToPhoto } from '../js/sharp.js';
 
 const near = (a, b, eps = 1e-6, msg) => assert.ok(Math.abs(a - b) <= eps, `${msg || ''} ${a} !~ ${b}`);
@@ -70,5 +71,37 @@ const mkView = (w, h, sw, sh, fit) => { const v = new View({ getContext: () => n
   assert.equal(mapQuadToPhoto(quad, { w: 1920, h: 1080 }, { w: 4000, h: 1000 }), null);
   assert.equal(mapQuadToPhoto([[0, 0], [1920, 1080]], { w: 1920, h: 1080 }, { w: 1920, h: 1080 }, { zoomRatio: 2 }), null);
   assert.equal(mapQuadToPhoto(quad, { w: 0, h: 1080 }, { w: 10, h: 10 }), null);
+}
+
+/* ---- resolution selection (pure) ---- */
+{
+  const c = candidateSizes(4032, 3024, 16 / 9);
+  assert.deepEqual(c.map((x) => `${x.w}x${x.h}`), ['1920x1080', '2560x1440', '3840x2160', '4032x3024']);
+  assert.deepEqual(candidateSizes(1920, 1080, 16 / 9).map((x) => `${x.w}x${x.h}`), ['1920x1080']);
+  assert.deepEqual(candidateSizes(0, 0), []);
+  // largest >= 15 fps wins, regardless of order
+  const r = [{ w: 1920, h: 1080, fps: 30 }, { w: 3840, h: 2160, fps: 15 }, { w: 4032, h: 3024, fps: 9 }, { w: 2560, h: 1440, fps: 24 }];
+  assert.equal(pickLargestAtFps(r).w, 3840);
+  assert.equal(pickLargestAtFps(r, 20).w, 2560);
+  assert.equal(pickLargestAtFps([{ w: 1, h: 1, fps: 10 }]), null);
+
+  // simulated device: fps per size; autoSelect steps up, stops at the first slow size and steps back to the best good one
+  const run = async (fpsBySize, failAt) => {
+    const applied = []; let cur = null;
+    const out = await autoSelect(c, {
+      apply: async (s) => { if (`${s.w}` === failAt) throw new Error('OverconstrainedError'); applied.push(`${s.w}`); cur = s; return true; },
+      measure: async () => fpsBySize[cur.w],
+    });
+    return { out, applied };
+  };
+  let o = await run({ 1920: 30, 2560: 28, 3840: 14, 4032: 5 });
+  assert.equal(o.out.chosen.w, 2560, 'steps back from 3840 (14 fps) to 2560');
+  assert.deepEqual(o.applied, ['1920', '2560', '3840', '2560'], 'stopped after the first slow step, then re-applied the best');
+  o = await run({ 1920: 30, 2560: 30, 3840: 30, 4032: 16 });
+  assert.equal(o.out.chosen.w, 4032); assert.equal(o.applied.length, 4, 'no step-back when the max is fast enough');
+  o = await run({ 1920: 8 });
+  assert.equal(o.out.chosen, null, 'even the first step is too slow → null (caller falls back to 720p)');
+  o = await run({ 1920: 30, 2560: 30, 3840: 30, 4032: 30 }, '2560');
+  assert.equal(o.out.chosen.w, 1920, 'a rejected constraint ends the climb silently');
 }
 console.log('unit tests passed');

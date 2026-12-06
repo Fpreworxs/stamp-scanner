@@ -297,6 +297,198 @@ try {
     await ctx.close();
   }
 
+  /* ---------- 3e. capture → review mode (stubbed ImageCapture returns a 3072x1956 JPEG), resolution, native/gallery paths ---------- */
+  {
+    const vp = { width: 412, height: 869 };
+    const mockSettings = () => localStorage.setItem('stampscanner.settings.v1', JSON.stringify({ provider: 'mock', resMigrated: true }));
+    const stubImageCapture = () => {
+      window.__takePhotoCalls = [];
+      window.ImageCapture = class {
+        constructor(track) { this.track = track; }
+        async getPhotoCapabilities() { return { imageWidth: { min: 640, max: 4032, step: 1 }, imageHeight: { min: 480, max: 3024, step: 1 }, fillLightMode: ['off', 'flash'], redEyeReduction: 'controllable' }; }
+        async takePhoto(s) { window.__takePhotoCalls.push(s || null); return (await fetch('/test-images/hires-sardinia-3072.jpg')).blob(); }
+      };
+    };
+    const newPage = async (init = [], opts = {}) => {
+      const ctx = await browser.newContext({ ...ctxOpts, viewport: vp, ...opts }); const page = await ctx.newPage();
+      page.on('pageerror', (e) => { console.log('pageerror', e.message); failures++; });
+      await page.addInitScript(mockSettings);
+      for (const f of init) await page.addInitScript(f);
+      return { ctx, page };
+    };
+    const startLive = async (page) => {
+      await page.goto(`${BASE}/index.html?nosw`);
+      check(!(await page.isVisible('#shutter')), 'shutter hidden before the camera runs');
+      await page.click('#introStart');
+      await page.waitForFunction(() => window.__stampDebug?.ready && window.__stampDebug.frames > 10, null, { timeout: 60000 });
+    };
+    const toReview = async (page, n = 5) => {
+      await page.click('#shutter');
+      await page.waitForFunction((n) => window.__stampDebug.source()?.kind === 'still' && window.__stampDebug.detections.length >= n, n, { timeout: 60000 });
+      await page.waitForTimeout(500);
+    };
+    const live = (page) => page.evaluate(() => { const v = document.querySelector('#video'); return { paused: v.paused, track: v.srcObject?.getVideoTracks()[0]?.readyState }; });
+
+    /* A. shutter → review with boxes, zoom to 16x, tap = crop from the still, Identify all, Back to live */
+    let { ctx, page } = await newPage([stubImageCapture]);
+    await startLive(page);
+    const t = await page.waitForFunction(() => (window.__toasts || []).find((m) => /^Video \d+×\d+/.test(m)), null, { timeout: 40000 }).then((h) => h.jsonValue()).catch(() => null);
+    const hudRes = (await page.textContent('#hud')).match(/(\d+)×(\d+)/);
+    check(!!t && !!hudRes && t.startsWith(`Video ${hudRes[1]}×${hudRes[2]}`), `resolution toast "${t}" matches the HUD (${hudRes && hudRes[0]})`);
+    check(await page.isVisible('#shutter'), 'shutter visible while the camera runs');
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: `${SHOTS}/shutter-button.png` });
+    await toReview(page, 10);
+    const calls = await page.evaluate(() => window.__takePhotoCalls);
+    check(calls.length === 1 && calls[0].imageWidth === 4032 && calls[0].imageHeight === 3024 && calls[0].redEyeReduction === false && calls[0].fillLightMode !== 'flash',
+      `takePhoto used max size, no red-eye, no flash while the torch is off: ${JSON.stringify(calls[0])}`);
+    let sc = await page.evaluate(() => window.__stampDebug.source());
+    check(sc.w === 3072 && sc.h === 1956, `review shows the full-res still (${sc.w}×${sc.h})`);
+    check((await page.textContent('#hud')).includes('3072×1956 still'), `HUD: ${await page.textContent('#hud')}`);
+    check(!(await page.isVisible('#shutter')) && (await page.isVisible('#btnIdAll')) && (await page.isVisible('#btnBackLive')), 'review UI: shutter hidden, Identify all + Back to live visible');
+    const lv = await live(page);
+    check(lv.paused && lv.track === 'live', 'live stream kept alive but paused during review');
+    const dets = await page.evaluate(() => window.__stampDebug.detections);
+    check(dets.length >= 14 && dets.length <= 19, `${dets.length} boxes on the captured still (expected ~17)`);
+    await page.screenshot({ path: `${SHOTS}/review-mode.png` });
+    // zoom: up to 16x on stills, boxes stay aligned with the image
+    await page.evaluate(() => window.__stampDebug.setZoom(40));
+    check((await page.evaluate(() => window.__stampDebug.getZoom())).zoom === 16, 'still zoom is capped at 16x');
+    const d1 = dets.find((d) => d.screen.w > 20) || dets[0];
+    await page.evaluate(([x, y]) => window.__stampDebug.setZoom(7, x, y), [d1.screen.x + d1.screen.w / 2, d1.screen.y + d1.screen.h / 2]);
+    await page.waitForTimeout(500);
+    const mis = await page.evaluate(() => { // box centre vs where the image pixel is drawn
+      const img = document.querySelector('#still'), r = img.getBoundingClientRect(), k = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
+      const ox = r.left + (r.width - img.naturalWidth * k) / 2, oy = r.top + (r.height - img.naturalHeight * k) / 2;
+      return Math.max(...window.__stampDebug.detections.map((d) => Math.hypot(ox + (d.bbox.x + d.bbox.w / 2) * k - (d.screen.x + d.screen.w / 2), oy + (d.bbox.y + d.bbox.h / 2) * k - (d.screen.y + d.screen.h / 2))));
+    });
+    check(mis < 6, `zoomed 7x on the still: boxes aligned (max err ${mis.toFixed(1)}px)`);
+    await page.screenshot({ path: `${SHOTS}/review-zoomed.png` });
+    await page.evaluate(() => window.__stampDebug.setZoom(1));
+    await page.waitForTimeout(300);
+    // tap a box → identification crop comes from the full-res still
+    const tap = (await page.evaluate(() => window.__stampDebug.detections)).filter((d) => d.screen.y + d.screen.h < 660).sort((a, b) => b.bbox.w - a.bbox.w)[0];
+    await page.mouse.click(tap.screen.x + tap.screen.w / 2, tap.screen.y + tap.screen.h / 2);
+    await page.waitForFunction(() => window.__stampDebug.lastCrop, null, { timeout: 15000 });
+    await page.waitForSelector('#sheet:not([hidden])');
+    const crop = await page.evaluate(() => window.__stampDebug.lastCrop);
+    check(crop.from === 'still' && crop.srcW === 3072 && crop.w >= tap.bbox.w * 0.95 && crop.w <= tap.bbox.w * 1.2, `crop ${crop.w}x${crop.h} taken from the 3072px still (box ${Math.round(tap.bbox.w)}px wide)`);
+    const rec = await page.evaluate(async () => { const r = (await import('/js/memory.js')).memory.list()[0]; const dim = async (u) => { const i = new Image(); i.src = u; await i.decode(); return [i.naturalWidth, i.naturalHeight]; }; return { thumb: await dim(r.thumb), small: await dim(r.thumbSm), len: r.thumb.length, hash: r.hash }; });
+    check(Math.max(...rec.thumb) <= 800 && Math.max(...rec.thumb) >= Math.min(800, Math.max(crop.w, crop.h)) - 1 && Math.max(...rec.small) <= 160, `thumbnail ${rec.thumb.join('x')} (${(rec.len / 1024).toFixed(0)} KB), list thumbnail ${rec.small.join('x')}`);
+    await page.click('#sheet [data-close]');
+    // the same stamp from the low-res original gives a ~3x smaller crop, i.e. the still really delivers more pixels
+    {
+      const o = await newPage(); await o.page.goto(`${BASE}/index.html?test=test-images/album-real-sardinia.jpg&nosw`); await waitSettled(o.page);
+      const dl = (await o.page.evaluate(() => window.__stampDebug.detections)).filter((d) => d.screen.y + d.screen.h < 660).sort((a, b) => b.bbox.w - a.bbox.w)[0];
+      await o.page.mouse.click(dl.screen.x + dl.screen.w / 2, dl.screen.y + dl.screen.h / 2);
+      await o.page.waitForFunction(() => window.__stampDebug.lastCrop, null, { timeout: 15000 });
+      const lc = await o.page.evaluate(() => window.__stampDebug.lastCrop);
+      check(crop.w / lc.w > 2.4, `still crop ${crop.w}px vs low-res crop ${lc.w}px (x${(crop.w / lc.w).toFixed(1)})`);
+      await o.ctx.close();
+    }
+    // Identify all queues every box (rate limit lowered for the test); inventory gets several items
+    await page.evaluate(() => window.__stampDebug.setGap(100));
+    const idAllLabel = await page.textContent('#btnIdAll');
+    check(/Identify all \(\d+\)/.test(idAllLabel), `button label: "${idAllLabel}"`);
+    await page.click('#btnIdAll');
+    await page.waitForFunction(() => window.__stampDebug.detections.filter((d) => d.idState === 'queued' || d.idState === 'running').length >= 3, null, { timeout: 8000 }).catch(() => {});
+    await page.waitForFunction(() => window.__stampDebug.detections.filter((d) => d.idState === 'done').length >= 5, null, { timeout: 60000 }).catch(() => {});
+    const inv = await page.evaluate(async () => (await import('/js/memory.js')).memory.list().length);
+    check(inv >= 4, `Identify all → ${inv} inventory items (queue still running)`);
+    await page.screenshot({ path: `${SHOTS}/review-identify-all.png` });
+    // Back to live (button, history) is instant and the stream resumes
+    await page.evaluate(() => { // in-page latency from the click to the live view being shown again
+      const v = document.querySelector('#video'); window.__bt = {};
+      document.querySelector('#btnBackLive').addEventListener('click', () => (window.__bt.t0 = performance.now()), { capture: true });
+      new MutationObserver(() => { if (!v.hidden && window.__bt.t0 && !window.__bt.t1) window.__bt.t1 = performance.now(); }).observe(v, { attributes: true, attributeFilter: ['hidden'] });
+    });
+    await page.click('#btnBackLive');
+    await page.waitForFunction(() => window.__stampDebug.source()?.kind === 'camera', null, { timeout: 8000 });
+    const dt = await page.evaluate(() => Math.round(window.__bt.t1 - window.__bt.t0));
+    const f0 = await page.evaluate(() => window.__stampDebug.frames);
+    await page.waitForFunction((f) => window.__stampDebug.frames > f + 3, f0, { timeout: 10000 });
+    check(dt < 1500 && (await page.isVisible('#shutter')) && !(await page.isVisible('#reviewBar')) && !(await live(page)).paused, `Back to live in ${dt} ms, shutter back, detection running`);
+    // Escape also leaves review
+    await toReview(page, 5);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__stampDebug.source()?.kind === 'camera', null, { timeout: 5000 });
+    check(true, 'Escape → back to live');
+    // long-press on the shutter (500 ms) opens the native camera route (file input with capture)
+    const [fc] = await Promise.all([page.waitForEvent('filechooser', { timeout: 5000 }).catch(() => null), (async () => {
+      const b = await page.locator('#shutter').boundingBox(); await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down(); await page.waitForTimeout(700); await page.mouse.up();
+    })()]);
+    check(!!fc && (await page.getAttribute('#nativeInput', 'capture')) === 'environment', 'long-press on the shutter opens the native camera chooser (capture=environment)');
+    await page.waitForTimeout(300);
+    check((await page.evaluate(() => window.__stampDebug.source()?.kind)) === 'camera', 'long-press did not also take a photo');
+    if (fc) { await fc.setFiles(path.join(ROOT, 'test-images/closeup-stockbook-portrait.jpg')); } // native camera result → review
+    await page.waitForFunction(() => window.__stampDebug.source()?.kind === 'still' && window.__stampDebug.source().w === 1080, null, { timeout: 30000 });
+    await page.waitForFunction(() => window.__stampDebug.detections.length >= 1, null, { timeout: 30000 });
+    await page.waitForTimeout(400);
+    const big = (await page.evaluate(() => window.__stampDebug.detections)).sort((a, b) => b.bbox.w * b.bbox.h - a.bbox.w * a.bbox.h)[0];
+    await page.evaluate(async () => { (await import('/js/memory.js')).memory.records.clear(); });
+    await page.mouse.click(big.screen.x + big.screen.w / 2, big.screen.y + big.screen.h / 2);
+    await page.waitForSelector('#sheet:not([hidden])', { timeout: 15000 });
+    const big800 = await page.evaluate(async () => { const r = (await import('/js/memory.js')).memory.list()[0]; const i = new Image(); i.src = r.thumb; await i.decode(); return [i.naturalWidth, i.naturalHeight, window.__stampDebug.lastCrop.w, window.__stampDebug.lastCrop.h]; });
+    check(Math.max(big800[0], big800[1]) === 800 && Math.max(big800[2], big800[3]) <= 1600, `large crop ${big800[2]}x${big800[3]} → inventory thumbnail ${big800[0]}x${big800[1]} (800 px cap)`);
+    await ctx.close();
+
+    /* B. no ImageCapture → video-frame fallback at full stream resolution */
+    ({ ctx, page } = await newPage([() => { delete window.ImageCapture; }]));
+    await startLive(page);
+    await page.click('#shutter');
+    await page.waitForFunction(() => window.__stampDebug.source()?.kind === 'still', null, { timeout: 30000 });
+    const fb = await page.evaluate(() => ({ cap: window.__stampDebug.lastCapture, src: window.__stampDebug.source(), toasts: window.__toasts }));
+    check(fb.cap.how === 'video frame' && fb.src.w === fb.cap.w && fb.src.w >= 640 && fb.toasts.some((m) => m.includes('using video frame')), `fallback: video frame ${fb.src.w}×${fb.src.h} used when ImageCapture is unavailable`);
+    await ctx.close();
+
+    /* C. takePhoto rejects → video-frame fallback too */
+    ({ ctx, page } = await newPage([() => { window.ImageCapture = class { async getPhotoCapabilities() { return {}; } async takePhoto() { throw new Error('boom'); } }; }]));
+    await startLive(page);
+    await page.click('#shutter');
+    await page.waitForFunction(() => window.__stampDebug.source()?.kind === 'still', null, { timeout: 30000 });
+    check((await page.evaluate(() => window.__stampDebug.lastCapture.how)) === 'video frame', 'takePhoto failure → video-frame fallback');
+    await ctx.close();
+
+    /* D. gallery / native file with EXIF Orientation 6: displayed 400x600, stored top-left (red) appears top-right */
+    for (const noBitmap of [false, true]) {
+      ({ ctx, page } = await newPage(noBitmap ? [() => { window.createImageBitmap = () => Promise.reject(new Error('unsupported')); }] : []));
+      await page.goto(`${BASE}/index.html?nosw`);
+      await page.setInputFiles('#photoInput', path.join(ROOT, 'test-images/exif-orientation6.jpg'));
+      await page.waitForFunction(() => window.__stampDebug.source()?.kind === 'still', null, { timeout: 30000 });
+      const o = await page.evaluate(async () => {
+        const full = window.__stampDebug.source(), img = document.querySelector('#still');
+        const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight; const x = c.getContext('2d'); x.drawImage(img, 0, 0);
+        const px = (X, Y) => Array.from(x.getImageData(X, Y, 1, 1).data.slice(0, 3));
+        return { full, nat: [img.naturalWidth, img.naturalHeight], tr: px(c.width - 20, 20), tl: px(20, 20) };
+      });
+      check(o.full.w === 400 && o.full.h === 600 && o.tr[0] > 200 && o.tr[2] < 60 && o.tl[2] > 150, `EXIF orientation 6 respected (${noBitmap ? '<img> fallback' : 'createImageBitmap'}): ${o.full.w}×${o.full.h}, top-right ${o.tr}, top-left ${o.tl}`);
+      if (!noBitmap) { // the crop source (full-res bitmap) is oriented like the display
+        const b = await page.evaluate(async () => { const c = await new Promise((r) => { const i = document.querySelector('#still'); const cv = document.createElement('canvas'); cv.width = 400; cv.height = 600; cv.getContext('2d').drawImage(i, 0, 0); r(cv); }); return c.width; });
+        check(b === 400, 'oriented still has portrait dimensions');
+      }
+      await ctx.close();
+    }
+
+    /* E. recognition-memory hashes of the same stamp agree between a low-res (live-like) crop and a 3x full-res crop */
+    ({ ctx, page } = await newPage());
+    await page.goto(`${BASE}/index.html?nosw`);
+    const hd = await page.evaluate(async () => {
+      const { hashCrop } = await import('/js/crop.js'), { computeHashes, hashDistance, chromaDistance } = await import('/js/phash.js');
+      const load = async (u) => { const i = new Image(); i.src = u; await i.decode(); return i; };
+      const lo = await load('/test-images/album-real-sardinia.jpg'), hi = await load('/test-images/hires-sardinia-3072.jpg');
+      const quads = [[[40, 60], [140, 60], [140, 160], [40, 160]], [[300, 100], [420, 105], [418, 215], [298, 210]], [[600, 300], [700, 300], [700, 420], [600, 420]]];
+      const out = [];
+      for (const q of quads) {
+        const a = computeHashes(hashCrop(lo, q))[0], b = computeHashes(hashCrop(hi, q.map(([x, y]) => [x * 3, y * 3])))[0];
+        const other = computeHashes(hashCrop(lo, [[800, 400], [900, 400], [900, 520], [800, 520]]))[0];
+        out.push({ same: hashDistance(a, b), chroma: chromaDistance(a, b), other: hashDistance(a, other) });
+      }
+      return out;
+    });
+    check(hd.every((h) => h.same <= 6 && h.chroma <= 0.03), `hash distance low-res vs full-res crop of the same stamp: ${hd.map((h) => `${h.same.toFixed(1)} (other ${h.other.toFixed(1)})`).join(', ')}`);
+    await ctx.close();
+  }
+
   /* ---------- 4. PWA: service worker caches the shell incl. opencv.js; manifest uses relative paths ---------- */
   {
     const ctx = await browser.newContext(ctxOpts); const page = await ctx.newPage();

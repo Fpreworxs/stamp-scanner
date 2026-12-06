@@ -30,6 +30,18 @@
     <button id="btnTorch" type="button" aria-pressed="false" aria-label="Torch" hidden>🔦</button>
   </div>
 
+  <!-- Shutter (camera running): tap = full-resolution still, long-press = native camera app -->
+  <div id="shutterWrap" hidden>
+    <button id="shutter" type="button" aria-label="Capture full-resolution photo" title="Tap: capture · hold: native camera"><span></span></button>
+    <button id="btnNative" type="button" aria-label="Native camera (max quality)" title="Native camera (max quality)">📸</button>
+  </div>
+
+  <!-- Review mode (frozen still) -->
+  <div id="reviewBar" hidden>
+    <button id="btnBackLive" type="button">← Back to live</button>
+    <button id="btnIdAll" type="button" class="primary">Identify all</button>
+  </div>
+
   <div id="hud" hidden>-- fps · 0 boxes</div>
 
   <!-- Landing / start screen -->
@@ -51,6 +63,7 @@
     <button id="btnInv"><i>🗂️</i><span>Inventory</span></button>
     <button id="btnSet"><i>⚙️</i><span>Settings</span></button>
     <input id="photoInput" type="file" accept="image/*" hidden>
+    <input id="nativeInput" type="file" accept="image/*" capture="environment" hidden>
   </nav>
 
   <!-- Inventory panel -->
@@ -123,12 +136,14 @@
       <h3>Camera</h3>
       <label>Video resolution
         <select id="setVideoRes">
-          <option value="1080p">1080p (default)</option>
-          <option value="4k">4K (may lower fps)</option>
+          <option value="auto">Auto (highest keeping ≥ 15 fps)</option>
           <option value="720p">720p</option>
+          <option value="1080p">1080p</option>
+          <option value="max">Max (sensor maximum, may lower fps)</option>
         </select></label>
       <label class="check"><input id="setSharp" type="checkbox"> Sharp capture (full-resolution still + best of 3 frames)</label>
-      <p class="small">Resolution applies when the camera (re)starts. Detection always runs on a downscaled frame.</p>
+      <button id="setNative" type="button">Native camera (max quality)</button>
+      <p class="small">Resolution applies when the camera (re)starts. Detection always runs on a downscaled frame. The round shutter takes a full-resolution still; hold it (or use the button above) to open the phone's camera app instead.</p>
 
       <p class="small">Estimated values are rough AI guesses, not catalogue values.</p>
       <button id="btnClearData" class="danger">Clear settings &amp; keys</button>
