@@ -22,6 +22,8 @@ function merge(base, over) {
 }
 export const settings = merge(structuredClone(DEFAULTS), JSON.parse(localStorage.getItem(KEY) || '{}'));
 export const saveSettings = () => localStorage.setItem(KEY, JSON.stringify(settings));
+// Migrate models Google no longer offers to new keys.
+if (['gemini-2.5-flash', 'gemini-2.5-flash-lite', ''].includes(settings.gemini.model)) { settings.gemini.model = DEFAULTS.gemini.model; saveSettings(); }
 
 /** Wire up the settings form. `onChange` is called after every edit. */
 export function initSettingsUI(onChange = () => {}) {
