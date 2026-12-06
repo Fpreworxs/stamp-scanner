@@ -7,7 +7,6 @@ import { iou } from './tracker.js';
 
 export const BATCH_MAX = 20;                 // max stamps per request
 export const EDGE_SMALL = 768, EDGE_LARGE = 704; // crop long edge (px): 768 up to 12 stamps per request, 704 above
-export const CHUNK_TARGET = 14;             // when a job needs several requests, each carries about this many stamps
 export const SINGLE_EDGE = 1600;             // long edge (px) of single-stamp crops (tap / individual fallback)
 export const SINGLES_MAX = 3;                // after a grouped retry at most this many singles are sent, else leave them unidentified
 export const STABLE_MS = 1000;               // live Auto-ID: boxes must stay put this long before a batch fires
@@ -19,8 +18,8 @@ export function chunk(arr, size = BATCH_MAX) {
   for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
   return out;
 }
-/** Number of requests for `len` stamps: one request up to BATCH_MAX; beyond that balanced chunks of about CHUNK_TARGET (25 -> 2, 40 -> 3). */
-const chunkCount = (len, max = BATCH_MAX) => (len <= max ? 1 : Math.ceil(len / Math.min(max, CHUNK_TARGET)));
+/** Number of requests for `len` stamps: one request up to BATCH_MAX; beyond that ceil(len/BATCH_MAX) balanced chunks (25 -> 13+12, 40 -> 20+20): fewest requests, since the per-minute quota is the scarce resource. */
+const chunkCount = (len, max = BATCH_MAX) => (len <= max ? 1 : Math.ceil(len / max));
 /** Balanced chunks: sizes differ by at most one, larger ones first (25 -> 13+12, 40 -> 14+13+13, 12 -> 12, 20 -> 20). Never above `max`. */
 export function balancedChunks(arr, max = BATCH_MAX) {
   if (!arr.length) return [];

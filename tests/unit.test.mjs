@@ -114,8 +114,8 @@ console.log('unit tests passed');
   assert.deepEqual(chunk([], 12), []);
   const idx = (n) => Array.from({ length: n }, (_, i) => i);
   const sizes = (n) => balancedChunks(idx(n)).map((c) => c.length);
-  assert.deepEqual(sizes(25), [13, 12]); assert.deepEqual(sizes(28), [14, 14]); assert.deepEqual(sizes(29), [10, 10, 9]); assert.deepEqual(sizes(40), [14, 13, 13]); assert.deepEqual(sizes(12), [12]);
-  assert.deepEqual(sizes(20), [20]); assert.deepEqual(sizes(21), [11, 10]); assert.deepEqual(sizes(1), [1]); assert.deepEqual(sizes(0), []);
+  assert.deepEqual(sizes(25), [13, 12]); assert.deepEqual(sizes(28), [14, 14]); assert.deepEqual(sizes(29), [15, 14]); assert.deepEqual(sizes(40), [20, 20]); assert.deepEqual(sizes(12), [12]);
+  assert.deepEqual(sizes(20), [20]); assert.deepEqual(sizes(21), [11, 10]); assert.deepEqual(sizes(41), [14, 14, 13]); assert.deepEqual(sizes(1), [1]); assert.deepEqual(sizes(0), []);
   assert.deepEqual(balancedChunks(idx(25)).flat(), idx(25), 'order preserved');
   assert.deepEqual([12, 13, 20, 24, 25].map((n) => batchEdgeFor(n)), [768, 704, 704, 768, 704]);
 
