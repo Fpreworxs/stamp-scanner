@@ -1,10 +1,11 @@
 {
   "name": "stamp-scanner",
   "private": true,
+  "type": "module",
   "version": "1.0.0",
   "description": "Stamp Scanner PWA (static, no build step). package.json is only for tests.",
   "scripts": {
-    "test": "node tests/playwright/run.mjs",
+    "test": "node tests/parse.test.mjs && node tests/unit.test.mjs && node tests/playwright/run.mjs",
     "icons": "python3 tools/make_icons.py"
   },
   "devDependencies": { "playwright": "^1.49.0" }

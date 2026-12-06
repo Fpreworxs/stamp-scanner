@@ -12,6 +12,8 @@ export const DEFAULTS = {
   compare: 'high', // 'high' (upper estimate) | 'mid'
   hashDist: 10,    // recognition-memory max combined Hamming distance (0..64)
   autoId: false,
+  sharpCapture: true,  // best-of-3 frames + full-resolution still for identification crops
+  videoRes: '1080p',   // '720p' | '1080p' | '4k' (live view; stills use ImageCapture)
 };
 const PRESET_URLS = { xai: 'https://api.x.ai/v1', openai: 'https://api.openai.com/v1', openrouter: 'https://openrouter.ai/api/v1' };
 
@@ -41,6 +43,7 @@ export function initSettingsUI(onChange = () => {}) {
     el('setProvider').value = s.provider;
     el('setGeminiKey').value = s.gemini.key; el('setGeminiModel').value = s.gemini.model;
     el('setBaseUrl').value = s.openai.baseUrl; el('setModel').value = s.openai.model; el('setOpenaiKey').value = s.openai.key;
+    el('setVideoRes').value = s.videoRes; el('setSharp').checked = s.sharpCapture;
     el('setThreshold').value = s.thresholdEur; el('setCompare').value = s.compare; el('setHashDist').value = s.hashDist;
     showProvider(); syncPreset();
   };
@@ -54,6 +57,8 @@ export function initSettingsUI(onChange = () => {}) {
   on('setModel', (v) => { s.openai.model = v.trim(); syncPreset(); });
   on('setOpenaiKey', (v) => { s.openai.key = v.trim(); s.openai.keys[s.openai.baseUrl] = s.openai.key; });
   on('setThreshold', (v) => (s.thresholdEur = Math.max(0, parseFloat(v) || 0)));
+  on('setVideoRes', (v) => (s.videoRes = v));
+  el('setSharp').addEventListener('change', () => { s.sharpCapture = el('setSharp').checked; commit(); });
   on('setCompare', (v) => (s.compare = v));
   on('setHashDist', (v) => (s.hashDist = Math.min(32, Math.max(0, parseInt(v, 10) || 0))));
   el('setPreset').addEventListener('change', () => {

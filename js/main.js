@@ -1,7 +1,9 @@
 // Stamp Scanner — app wiring: camera/still source → worker detection → tracker → overlay,
 // recognition memory (perceptual hashes), identification queue, UI.
 import { $, sleep, toast, valueFor } from './util.js';
-import { View } from './view.js';
+import { View, MAX_DIGITAL_ZOOM } from './view.js';
+import { CameraControl, RESOLUTIONS } from './camera.js';
+import { captureSharpCrop } from './capture.js';
 import { Detector, DETECT_WIDTH } from './detector.js';
 import { Tracker } from './tracker.js';
 import { drawOverlay, styleFor } from './overlay.js';
@@ -19,13 +21,15 @@ const tracker = new Tracker();
 let detector = null;
 let src = null;              // { kind:'camera'|'still', el, w, h }
 let stream = null;
+let cam = null;              // CameraControl for the live track (null for stills)
 let fps = 0, lastFpsT = 0;
 let pumping = false, stillRuns = 0;
 const STILL_PASSES = 15; // detection passes on a still image before idling
 let tracks = [];             // visible tracks (source px coordinates)
 
 // Test / debug hook (see tests/playwright)
-const debug = (window.__stampDebug = { detections: [], fps: 0, ready: false, rawCount: 0, frames: 0 });
+const debug = (window.__stampDebug = { detections: [], fps: 0, ready: false, rawCount: 0, frames: 0, lastCrop: null,
+  setZoom: (z, ax, ay) => setZoom(z, ax, ay), getZoom: () => ({ zoom: getZoom(), mode: cam?.zoomCaps ? 'optical' : 'digital', label: $('#zoomLabel').textContent }) });
 
 /* ---------------- source handling ---------------- */
 function setLoading(text) { $('#loading').hidden = !text; if (text) $('#loadingText').textContent = text; }
@@ -40,6 +44,8 @@ async function ensureDetector() {
 function setSource(s) {
   src = s; tracker.reset(); tracks = []; stillRuns = 0;
   view.setSource(s.w, s.h, s.kind === 'camera' ? 'cover' : 'contain');
+  view.resetZoom(); // digital zoom never survives a new source / stream restart
+  setupZoomUI();
   $('#intro').hidden = true; $('#hud').hidden = false;
   video.hidden = s.kind !== 'camera'; still.hidden = s.kind !== 'still';
   updateCameraButton();
@@ -50,13 +56,14 @@ async function startCamera() {
   try {
     await ensureDetector();
     stopCamera();
-    // Ask for the highest quality the device offers (4K ideal, falls back automatically).
+    // Live view at 1080p/30 by default (4K is a setting); full-resolution stills come from ImageCapture.
+    const [rw, rh] = RESOLUTIONS[settings.videoRes] || RESOLUTIONS['1080p'];
     stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 30 } },
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: rw }, height: { ideal: rh }, frameRate: { ideal: 30 } },
     });
-    // Best effort: continuous autofocus for close-up macro work
-    try { await stream.getVideoTracks()[0].applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch { /* unsupported */ }
+    cam = new CameraControl(stream.getVideoTracks()[0]);
+    cam.startContinuousFocus(); // best effort: continuous autofocus for close-up macro work
     video.srcObject = stream;
     await video.play();
     await new Promise((r) => (video.videoWidth ? r() : video.addEventListener('loadedmetadata', r, { once: true })));
@@ -66,7 +73,7 @@ async function startCamera() {
     console.error(e);
   }
 }
-function stopCamera() { stream?.getTracks().forEach((t) => t.stop()); stream = null; video.srcObject = null; if (src?.kind === 'camera') src = null; }
+function stopCamera() { cam?.stop(); cam = null; stream?.getTracks().forEach((t) => t.stop()); stream = null; video.srcObject = null; if (src?.kind === 'camera') src = null; }
 function updateCameraButton() {
   const live = src?.kind === 'camera';
   $('#btnCamera').classList.toggle('live', live);
@@ -178,7 +185,14 @@ async function identifyTrack(t) {
     const m = memory.match(hashes, settings.hashDist);
     if (m) { t.recordId = m.record.id; t.idState = 'done'; t.fromMemory = true; if (manual) openSheet(m.record.id); return; }
     t.idState = 'running';
-    const crop = cropQuad(src.el, t.quad, { pad: 0.04, maxEdge: 1600 }); // full-resolution crop with small padding
+    const cropOpts = { pad: 0.04, maxEdge: 1600 }; // full-resolution crop with small padding
+    let crop = null;
+    if (settings.sharpCapture && src.kind === 'camera') {
+      try { crop = (await captureSharpCrop({ video, getQuad: () => t.quad, cam, cropOpts })).canvas; }
+      catch (e) { console.warn('sharp capture failed, using current frame:', e.message || e); }
+    }
+    crop ||= cropQuad(src.el, t.quad, cropOpts);
+    debug.lastCrop = { w: crop.width, h: crop.height, url: crop.toDataURL('image/jpeg', 0.7) };
     const res = await identify(settings, canvasToJpegDataUrl(crop, 0.9));
     if (!res.is_stamp) { t.idState = 'error'; t.notStamp = true; if (manual) toast('Not recognised as a stamp'); return; }
     const rec = makeRecord(res, thumbnail(crop), hashes[0], { provider: settings.provider, model: settings.provider === 'gemini' ? settings.gemini.model : settings.openai.model });
@@ -205,18 +219,95 @@ function render() {
   });
   requestAnimationFrame(render);
 }
-setInterval(() => { if (src) $('#hud').textContent = `${fps.toFixed(0)} fps · ${tracks.length} box${tracks.length === 1 ? '' : 'es'}${src.kind === 'still' ? ' · photo' : ''}`; }, 250);
+setInterval(() => { if (src) $('#hud').textContent = `${fps.toFixed(0)} fps · ${tracks.length} box${tracks.length === 1 ? '' : 'es'} · ${src.w}×${src.h}${src.kind === 'still' ? ' photo' : ''} · ${zoomLabel()}`; }, 250);
 
 /* ---------------- interaction ---------------- */
-overlay.addEventListener('click', (e) => {
+/* ---------------- zoom (optical via the track, else digital) ---------------- */
+const getZoom = () => (cam?.zoomCaps ? cam.currentZoom() : view.zoom);
+const zoomRange = () => cam?.zoomCaps || { min: 1, max: MAX_DIGITAL_ZOOM, step: 0.1 };
+const zoomLabel = () => `${getZoom().toFixed(1)}x${cam?.zoomCaps ? '' : ' digital'}`;
+function setZoom(z, ax, ay) {
   if (!src) return;
-  const r = overlay.getBoundingClientRect();
-  const [x, y] = view.toSource(e.clientX - r.left, e.clientY - r.top);
+  const r = zoomRange(); z = Math.min(r.max, Math.max(r.min, z));
+  if (cam?.zoomCaps) cam.setZoom(z); else view.zoomAt(z, ax, ay);
+  updateZoomUI(z);
+}
+function updateZoomUI(z = getZoom()) {
+  $('#zoomLabel').textContent = zoomLabel().replace(/^[\d.]+/, z.toFixed(1));
+  $('#zoomSlider').value = z;
+}
+function setupZoomUI() {
+  const r = zoomRange(), sl = $('#zoomSlider');
+  sl.min = r.min; sl.max = r.max; sl.step = Math.max(r.step || 0.1, 0.01);
+  $('#zoomBar').hidden = false;
+  $('#btnTorch').hidden = !cam?.hasTorch; $('#btnTorch').setAttribute('aria-pressed', 'false');
+  updateZoomUI();
+}
+view.onChange = () => {
+  const { z, tx, ty } = view.cssTransform(), tf = z === 1 ? '' : `translate(${tx}px, ${ty}px) scale(${z})`;
+  video.style.transform = still.style.transform = tf;
+};
+$('#zoom1').addEventListener('click', () => setZoom(zoomRange().min <= 1 ? 1 : zoomRange().min));
+$('#zoom2').addEventListener('click', () => setZoom(2));
+$('#zoomMax').addEventListener('click', () => setZoom(zoomRange().max));
+$('#zoomSlider').addEventListener('input', (e) => setZoom(parseFloat(e.target.value)));
+$('#btnTorch').addEventListener('click', async () => {
+  if (!cam?.hasTorch) return;
+  const on = !cam.torchOn;
+  try { await cam.setTorch(on); $('#btnTorch').setAttribute('aria-pressed', on); } catch (e) { toast('Torch error: ' + e.message); }
+});
+
+/* ---------------- pointer gestures: pinch = zoom, drag = pan (digital), tap = identify / focus ---------------- */
+const ptrs = new Map(); // pointerId → {x, y} in canvas coordinates
+let pinch = null, panFrom = null, gestured = false;
+const rectXY = (e) => { const r = overlay.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+const pinchState = () => { const [a, b] = [...ptrs.values()]; return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 }; };
+overlay.addEventListener('pointerdown', (e) => {
+  overlay.setPointerCapture?.(e.pointerId);
+  ptrs.set(e.pointerId, rectXY(e));
+  if (ptrs.size === 1) { gestured = false; panFrom = { ...rectXY(e), moved: false }; }
+  if (ptrs.size === 2) { gestured = true; panFrom = null; pinch = { ...pinchState(), z0: getZoom() }; }
+});
+overlay.addEventListener('pointermove', (e) => {
+  if (!ptrs.has(e.pointerId)) return;
+  const p = rectXY(e); ptrs.set(e.pointerId, p);
+  if (ptrs.size === 2 && pinch) {
+    const s = pinchState();
+    if (!cam?.zoomCaps) { view.panBy(s.mx - pinch.mx, s.my - pinch.my); pinch.mx = s.mx; pinch.my = s.my; } // two-finger drag pans too
+    setZoom(pinch.z0 * (s.d / pinch.d), s.mx, s.my);
+  } else if (ptrs.size === 1 && panFrom && !cam?.zoomCaps && view.zoom > 1) {
+    if (!panFrom.moved && Math.hypot(p.x - panFrom.x, p.y - panFrom.y) < 8) return; // still a tap
+    panFrom.moved = gestured = true;
+    view.panBy(p.x - panFrom.x, p.y - panFrom.y); panFrom.x = p.x; panFrom.y = p.y;
+  }
+});
+const endPointer = (e) => {
+  ptrs.delete(e.pointerId);
+  if (ptrs.size < 2) pinch = null;
+  if (ptrs.size === 1) panFrom = { ...[...ptrs.values()][0], moved: true }; // continue as a pan without jumping
+};
+overlay.addEventListener('pointerup', endPointer);
+overlay.addEventListener('pointercancel', endPointer);
+
+function showFocusRing(x, y) {
+  const ring = $('#focusRing');
+  ring.hidden = false; ring.style.left = x + 'px'; ring.style.top = y + 'px';
+  ring.classList.remove('go'); void ring.offsetWidth; ring.classList.add('go');
+}
+
+overlay.addEventListener('click', (e) => {
+  if (!src || gestured) return;
+  const { x: sx, y: sy } = rectXY(e);
+  const [x, y] = view.toSource(sx, sy);
   // smallest box containing the tap, with a little slack for fingers
   const slack = 12 / view.scale;
   const hit = tracks.filter((t) => x >= t.bbox.x - slack && x <= t.bbox.x + t.bbox.w + slack && y >= t.bbox.y - slack && y <= t.bbox.y + t.bbox.h + slack)
     .sort((a, b) => a.bbox.w * a.bbox.h - b.bbox.w * b.bbox.h)[0];
-  if (!hit) return;
+  if (!hit) { // empty area: focus there (ring is shown even where focusing is unsupported)
+    showFocusRing(sx, sy);
+    if (src.kind === 'camera') cam?.focusAt(Math.min(1, Math.max(0, x / src.w)), Math.min(1, Math.max(0, y / src.h)));
+    return;
+  }
   const rec = recordOf(hit);
   if (rec) return openSheet(rec.id);
   if (hit.idState === 'running' || hit.idState === 'queued') return toast('Identification in progress…');
@@ -234,8 +325,9 @@ $('#photoInput').addEventListener('change', (e) => {
   const f = e.target.files[0]; if (f) loadStill(URL.createObjectURL(f)); e.target.value = '';
 });
 function setAuto(on) { settings.autoId = on; saveSettings(); $('#btnAuto').setAttribute('aria-pressed', on); }
+$('#setVideoRes').addEventListener('change', () => { if (src?.kind === 'camera') startCamera(); });
 $('#btnAuto').addEventListener('click', () => { setAuto(!settings.autoId); toast(`Auto-identify ${settings.autoId ? 'ON — new stable stamps are identified once' : 'off'}`); });
-function setSourceNone() { src = null; tracks = []; video.hidden = true; $('#intro').hidden = false; $('#hud').hidden = true; updateCameraButton(); }
+function setSourceNone() { src = null; tracks = []; video.hidden = true; $('#zoomBar').hidden = true; $('#intro').hidden = false; $('#hud').hidden = true; updateCameraButton(); }
 window.addEventListener('resize', () => view.resize());
 window.addEventListener('orientationchange', () => setTimeout(() => view.resize(), 200));
 document.addEventListener('visibilitychange', () => { if (document.hidden && src?.kind === 'camera') { stopCamera(); setSourceNone(); } });

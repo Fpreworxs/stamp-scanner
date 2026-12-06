@@ -120,6 +120,119 @@ try {
     await ctx.close();
   }
 
+  /* ---------- 3b. digital zoom (photo mode): overlay boxes must stay aligned with the stamps ---------- */
+  {
+    const ctx = await browser.newContext(ctxOpts); const page = await ctx.newPage();
+    page.on('pageerror', (e) => { console.log('pageerror', e.message); failures++; });
+    await page.goto(`${BASE}/index.html?test=test-images/album-light-perforated.jpg&nosw`);
+    await waitSettled(page);
+    const before = await page.evaluate(() => window.__stampDebug.detections);
+    // distance (CSS px) between each box centre and where the actual image pixel of the box centre is drawn
+    const misalign = () => page.evaluate(() => {
+      const img = document.querySelector('#still'), r = img.getBoundingClientRect(); // includes the CSS zoom transform
+      const k = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
+      const ox = r.left + (r.width - img.naturalWidth * k) / 2, oy = r.top + (r.height - img.naturalHeight * k) / 2;
+      return window.__stampDebug.detections.map((d) => Math.hypot(ox + (d.bbox.x + d.bbox.w / 2) * k - (d.screen.x + d.screen.w / 2), oy + (d.bbox.y + d.bbox.h / 2) * k - (d.screen.y + d.screen.h / 2)));
+    });
+    check(Math.max(...await misalign()) < 6, 'zoom 1x: boxes aligned with image pixels');
+    await page.evaluate(() => window.__stampDebug.setZoom(2));
+    await page.waitForTimeout(500);
+    const z = await page.evaluate(() => window.__stampDebug.getZoom());
+    check(z.mode === 'digital' && z.label === '2.0x digital' && (await page.textContent('#zoomLabel')) === '2.0x digital', `digital zoom label: "${z.label}"`);
+    check((await page.textContent('#hud')).includes('2.0x digital'), 'HUD shows zoom + resolution');
+    const after = await page.evaluate(() => window.__stampDebug.detections);
+    check(after.length === before.length, `same box count under zoom (${after.length})`);
+    const C = [180, 370]; // viewport centre
+    const off = before.map((b) => { const a = after.find((d) => d.id === b.id); return a ? Math.hypot((b.screen.x + b.screen.w / 2 - C[0]) * 2 + C[0] - (a.screen.x + a.screen.w / 2), (b.screen.y + b.screen.h / 2 - C[1]) * 2 + C[1] - (a.screen.y + a.screen.h / 2)) : 1e9; });
+    check(Math.max(...off) < 6, `2x about centre: box centres at 2x distance from centre (max err ${Math.max(...off).toFixed(1)}px)`);
+    check(Math.max(...await misalign()) < 6, 'zoom 2x: boxes aligned with image pixels');
+    await page.screenshot({ path: `${SHOTS}/zoom-digital-2x.png` });
+    await page.evaluate(() => window.__stampDebug.setZoom(3.3, 90, 640)); // off-centre anchor + clamping
+    await page.waitForTimeout(500);
+    check(Math.max(...await misalign()) < 6, 'zoom 3.3x about an off-centre point: boxes aligned with image pixels');
+    // pinch with real two-finger touch events (CDP) zooms and suppresses the tap
+    await page.evaluate(() => window.__stampDebug.setZoom(1));
+    const cdp = await ctx.newCDPSession(page);
+    const touch = (type, pts) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pts.map(([x, y], id) => ({ x, y, id })) });
+    await touch('touchStart', [[150, 370], [210, 370]]);
+    for (let i = 1; i <= 8; i++) await touch('touchMove', [[150 - i * 10, 370], [210 + i * 10, 370]]);
+    await touch('touchEnd', []);
+    await page.waitForTimeout(200);
+    const pz = (await page.evaluate(() => window.__stampDebug.getZoom())).zoom;
+    check(pz > 3.4 && pz < 3.9, `pinch (60px → 220px) zoomed to ${pz.toFixed(2)}x`);
+    await page.evaluate(() => window.__stampDebug.setZoom(1));
+    await page.waitForTimeout(300);
+    check(Math.abs((await page.evaluate(() => window.__stampDebug.getZoom())).zoom - 1) < 1e-6, 'zoom reset to 1x');
+    // tap on empty area shows the focus ring; no-op on stills
+    await page.mouse.click(5, 5);
+    check(await page.evaluate(() => document.querySelector('#focusRing').classList.contains('go')), 'tap on empty area shows focus ring');
+    await ctx.close();
+  }
+
+  /* ---------- 3c. identify crop under digital zoom comes from the right stamp ---------- */
+  {
+    const ctx = await browser.newContext(ctxOpts); const page = await ctx.newPage();
+    page.on('pageerror', (e) => { console.log('pageerror', e.message); failures++; });
+    await page.goto(`${BASE}/index.html?test=test-images/album-light-perforated.jpg&nosw`);
+    await page.evaluate(() => localStorage.setItem('stampscanner.settings.v1', JSON.stringify({ provider: 'mock' })));
+    await page.reload(); await waitSettled(page);
+    await page.evaluate(() => window.__stampDebug.setZoom(2.5, 180, 370));
+    await page.waitForTimeout(500);
+    const d = await page.evaluate(() => { // fully visible box closest to the viewport centre
+      const ds = window.__stampDebug.detections.filter((d) => d.screen.x > 0 && d.screen.y > 0 && d.screen.x + d.screen.w < 360 && d.screen.y + d.screen.h < 740);
+      ds.sort((a, b) => Math.hypot(a.screen.x + a.screen.w / 2 - 180, a.screen.y + a.screen.h / 2 - 370) - Math.hypot(b.screen.x + b.screen.w / 2 - 180, b.screen.y + b.screen.h / 2 - 370));
+      return ds[0];
+    });
+    check(!!d, 'a fully visible box exists at 2.5x');
+    await page.mouse.click(d.screen.x + d.screen.w / 2, d.screen.y + d.screen.h / 2);
+    await page.waitForFunction(() => window.__stampDebug.lastCrop, null, { timeout: 15000 });
+    await page.waitForSelector('#sheet:not([hidden])');
+    const diff = await page.evaluate(async (bb) => { // mean abs diff (0..255) between the crop and the expected source region, 32x32 gray
+      const img = document.querySelector('#still'), cr = new Image(); cr.src = window.__stampDebug.lastCrop.url; await cr.decode();
+      const g = (draw) => { const c = document.createElement('canvas'); c.width = c.height = 32; const x = c.getContext('2d'); draw(x); const p = x.getImageData(0, 0, 32, 32).data; return Array.from({ length: 1024 }, (_, i) => (p[i * 4] + p[i * 4 + 1] + p[i * 4 + 2]) / 3); };
+      const pad = 0.04, px = bb.w * pad, py = bb.h * pad;
+      const a = g((x) => x.drawImage(cr, 0, 0, 32, 32));
+      const e = g((x) => x.drawImage(img, bb.x - px, bb.y - py, bb.w + 2 * px, bb.h + 2 * py, 0, 0, 32, 32));
+      const wrong = g((x) => x.drawImage(img, bb.x + bb.w * 1.5, bb.y, bb.w, bb.h, 0, 0, 32, 32)); // the neighbouring stamp
+      const md = (u, v) => u.reduce((s, q, i) => s + Math.abs(q - v[i]), 0) / u.length;
+      return { right: md(a, e), wrong: md(a, wrong), crop: window.__stampDebug.lastCrop };
+    }, d.bbox);
+    await page.screenshot({ path: `${SHOTS}/zoom-identify-crop.png` });
+    check(diff.right < 25 && diff.right < diff.wrong, `identify crop under 2.5x zoom matches the tapped stamp (diff ${diff.right.toFixed(1)}, neighbour ${diff.wrong.toFixed(1)}, ${diff.crop.w}x${diff.crop.h})`);
+    await ctx.close();
+  }
+
+  /* ---------- 3d. camera controls UI (fake camera has no optical zoom → digital fallback; no torch) ---------- */
+  {
+    const ctx = await browser.newContext({ ...ctxOpts, viewport: { width: 412, height: 869 } }); const page = await ctx.newPage();
+    page.on('pageerror', (e) => { console.log('pageerror', e.message); failures++; });
+    await page.goto(`${BASE}/index.html?nosw`);
+    await page.click('#introStart');
+    await page.waitForFunction(() => window.__stampDebug?.ready && window.__stampDebug.frames > 10, null, { timeout: 60000 });
+    check(await page.isVisible('#zoomBar'), 'zoom controls visible with camera');
+    check(!(await page.isVisible('#btnTorch')), 'torch button hidden when track has no torch capability');
+    await page.click('#zoom2');
+    await page.waitForTimeout(300);
+    check((await page.textContent('#zoomLabel')) === '2.0x digital', `2x button → "${await page.textContent('#zoomLabel')}"`);
+    await page.click('#zoomMax');
+    check((await page.textContent('#zoomLabel')) === '8.0x digital', 'Max button → 8.0x digital');
+    await page.fill('#zoomSlider', '2.4');
+    check((await page.textContent('#zoomLabel')) === '2.4x digital', 'slider → 2.4x digital');
+    await page.click('#zoom1');
+    await page.mouse.click(200, 300); // empty area: ring, no crash though focus is unsupported
+    check(await page.evaluate(() => document.querySelector('#focusRing').classList.contains('go')), 'focus ring on camera tap');
+    await page.waitForTimeout(250);
+    await page.screenshot({ path: `${SHOTS}/zoom-controls.png` });
+    const hud = await page.textContent('#hud');
+    check(/\d+×\d+/.test(hud) && hud.includes('1.0x'), `HUD: ${hud}`);
+    // restarting the stream resets digital zoom
+    await page.click('#zoom2'); await page.click('#btnCamera'); await page.click('#introStart');
+    await page.waitForFunction(() => window.__stampDebug.frames > 5);
+    await page.waitForTimeout(300);
+    check((await page.evaluate(() => window.__stampDebug.getZoom())).zoom === 1, 'digital zoom reset after camera restart');
+    await ctx.close();
+  }
+
   /* ---------- 4. PWA: service worker caches the shell incl. opencv.js; manifest uses relative paths ---------- */
   {
     const ctx = await browser.newContext(ctxOpts); const page = await ctx.newPage();

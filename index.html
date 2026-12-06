@@ -17,7 +17,18 @@
     <video id="video" playsinline muted autoplay></video>
     <img id="still" alt="" hidden>
     <canvas id="overlay"></canvas>
+    <div id="focusRing" hidden></div>
   </main>
+
+  <!-- Zoom / torch controls -->
+  <div id="zoomBar" hidden>
+    <button id="zoom1" type="button">1x</button>
+    <button id="zoom2" type="button">2x</button>
+    <button id="zoomMax" type="button">Max</button>
+    <input id="zoomSlider" type="range" min="1" max="8" step="0.1" value="1" aria-label="Zoom">
+    <span id="zoomLabel">1.0x</span>
+    <button id="btnTorch" type="button" aria-pressed="false" aria-label="Torch" hidden>🔦</button>
+  </div>
 
   <div id="hud" hidden>-- fps · 0 boxes</div>
 
@@ -109,6 +120,16 @@
         <select id="setCompare"><option value="high">Upper estimate</option><option value="mid">Mid of range</option></select></label>
       <label>Recognition-memory strictness (max hash distance, 0–32)
         <input id="setHashDist" type="number" min="0" max="32" step="1" inputmode="numeric"></label>
+      <h3>Camera</h3>
+      <label>Video resolution
+        <select id="setVideoRes">
+          <option value="1080p">1080p (default)</option>
+          <option value="4k">4K (may lower fps)</option>
+          <option value="720p">720p</option>
+        </select></label>
+      <label class="check"><input id="setSharp" type="checkbox"> Sharp capture (full-resolution still + best of 3 frames)</label>
+      <p class="small">Resolution applies when the camera (re)starts. Detection always runs on a downscaled frame.</p>
+
       <p class="small">Estimated values are rough AI guesses, not catalogue values.</p>
       <button id="btnClearData" class="danger">Clear settings &amp; keys</button>
     </div>

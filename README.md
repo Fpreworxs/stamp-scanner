@@ -12,6 +12,15 @@ Built for a Samsung Galaxy S10e / Android 12 / Chrome, but works in any modern m
 5. **Auto-ID** toggle: identify each new, stable stamp once (max 1 request at a time, rate-limited).
 6. **Photo** loads a picture from the gallery/camera instead of the live view (same pipeline).
 
+### Camera controls
+- **Zoom**: pinch the live view, or use the **1x / 2x / Max** buttons and slider above the toolbar. If the camera track reports a `zoom` capability (Chrome on Android usually does for the main rear camera) this is *real optical/sensor zoom* (label e.g. `2.4x`); updates are throttled to ~12/s. Otherwise — and for photos — it falls back to **digital zoom** (label `2.0x digital`, max 8x): pinch zooms about your fingers, drag pans. Detection always runs on the full frame and boxes are mapped back, so overlay, taps and identify crops stay correct; digital zoom resets whenever the stream restarts.
+- **Focus**: continuous autofocus is requested on start. Tap an empty spot to focus there (single-shot with a point of interest, then back to continuous) — a ring is always shown, but focusing is a no-op if the camera doesn't support it. Tapping a box still identifies it.
+- **Torch** 🔦 button appears only if the track supports `torch`.
+- **Sharp capture** (Settings, on by default): on identify, grabs 3 frames over ~300 ms and keeps the sharpest crop (Laplacian variance); if `ImageCapture.takePhoto()` exists it also takes a full-resolution still, maps the box into it (centred-crop assumption when aspect ratios differ, zoom-aware) and uses that crop unless it is clearly blurrier than the video crop. Any failure falls back to the plain video frame.
+- **Video resolution** (Settings): 1080p (default, keeps ~30 fps), 4K or 720p for the live view; applies when the camera restarts. The HUD shows the actual resolution and zoom.
+
+Caveats: browsers don't have to honour `pointsOfInterest`/torch/zoom even when advertised; `takePhoto()` briefly freezes the preview (~0.5–2 s) and can fire the flash/shutter sound on some devices; the video→photo mapping is a heuristic and silently falls back to the video frame when implausible; digital zoom adds no real detail.
+
 Box colours: **red thick** = value above your threshold (default €25, compared on the *upper* estimate or the *mid* of the range — Settings) · **green thin** = identified · **yellow dashed** = identifying · **grey/white thin** = unidentified.
 
 ### Recognition memory
@@ -40,11 +49,11 @@ Frames are downscaled to 560 px wide and processed in a Web Worker running vendo
 No build step: serve the folder with any static server (`python3 -m http.server`; camera needs HTTPS or `localhost`).
 ```
 npm install && npx playwright install chromium
-npm test            # screenshots → /workspace/stamp-scanner-shots/ (override with SHOTS_DIR)
+npm test            # unit tests (node) + browser tests; screenshots → /workspace/stamp-scanner-shots/ (override with SHOTS_DIR)
 python3 tools/make_icons.py          # regenerate icons
 python3 tools/make_test_images.py <downloads> test-images
 ```
-Useful URL params: `?test=test-images/x.jpg` (auto-load a still), `&nosw` (skip service worker), `&dp=cannyLo:20,cannyHi:60` (override detector parameters). `window.__stampDebug` exposes `{detections, fps, ready}`.
+Useful URL params: `?test=test-images/x.jpg` (auto-load a still), `&nosw` (skip service worker), `&dp=cannyLo:20,cannyHi:60` (override detector parameters). `window.__stampDebug` exposes `{detections, fps, ready, setZoom(z, x, y), getZoom(), lastCrop}`.
 After changing shipped files bump `VERSION` in `sw.js` so installed clients refresh.
 
 ## Deploy
