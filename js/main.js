@@ -122,7 +122,7 @@ async function pump() {
       if (src !== cur) continue; // source changed meanwhile
       const scaled = dets.map((d) => ({ quad: d.quad.map((p) => [p[0] * k, p[1] * k]) }));
       tracks = tracker.update(scaled);
-      debug.rawCount = dets.length; debug.frames++; debug.ready = true;
+      debug.rawCount = dets.length; debug.rawDets = dets; debug.frames++; debug.ready = true;
       if (cur.kind === 'still') stillRuns++;
       afterTracking();
       const now = performance.now(), inst = 1000 / (now - lastFpsT || 1000); lastFpsT = now;
@@ -259,18 +259,34 @@ $('#btnTorch').addEventListener('click', async () => {
 
 /* ---------------- pointer gestures: pinch = zoom, drag = pan (digital), tap = identify / focus ---------------- */
 const ptrs = new Map(); // pointerId → {x, y} in canvas coordinates
-let pinch = null, panFrom = null, gestured = false;
+let pinch = null, panFrom = null, gestured = false, pressTimer = 0;
+const LONG_PRESS_MS = 500;
+const cancelPress = () => { clearTimeout(pressTimer); pressTimer = 0; };
 const rectXY = (e) => { const r = overlay.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
 const pinchState = () => { const [a, b] = [...ptrs.values()]; return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 }; };
 overlay.addEventListener('pointerdown', (e) => {
   overlay.setPointerCapture?.(e.pointerId);
   ptrs.set(e.pointerId, rectXY(e));
-  if (ptrs.size === 1) { gestured = false; panFrom = { ...rectXY(e), moved: false }; }
-  if (ptrs.size === 2) { gestured = true; panFrom = null; pinch = { ...pinchState(), z0: getZoom() }; }
+  if (ptrs.size === 1) {
+    gestured = false; panFrom = { ...rectXY(e), moved: false };
+    const { x: sx, y: sy } = rectXY(e);
+    cancelPress();
+    pressTimer = setTimeout(() => { // long-press on an empty area → manual box fallback (any mode)
+      pressTimer = 0;
+      if (!src || ptrs.size !== 1 || gestured) return;
+      const [x, y] = view.toSource(sx, sy);
+      if (trackAt(x, y)) return;
+      gestured = true; // swallow the click that follows the release
+      showFocusRing(sx, sy);
+      manualBoxAt(x, y);
+    }, LONG_PRESS_MS);
+  }
+  if (ptrs.size === 2) { cancelPress(); gestured = true; panFrom = null; pinch = { ...pinchState(), z0: getZoom() }; }
 });
 overlay.addEventListener('pointermove', (e) => {
   if (!ptrs.has(e.pointerId)) return;
   const p = rectXY(e); ptrs.set(e.pointerId, p);
+  if (pressTimer && panFrom && Math.hypot(p.x - panFrom.x, p.y - panFrom.y) > 8) cancelPress();
   if (ptrs.size === 2 && pinch) {
     const s = pinchState();
     if (!cam?.zoomCaps) { view.panBy(s.mx - pinch.mx, s.my - pinch.my); pinch.mx = s.mx; pinch.my = s.my; } // two-finger drag pans too
@@ -282,6 +298,7 @@ overlay.addEventListener('pointermove', (e) => {
   }
 });
 const endPointer = (e) => {
+  cancelPress();
   ptrs.delete(e.pointerId);
   if (ptrs.size < 2) pinch = null;
   if (ptrs.size === 1) panFrom = { ...[...ptrs.values()][0], moved: true }; // continue as a pan without jumping
@@ -295,17 +312,52 @@ function showFocusRing(x, y) {
   ring.classList.remove('go'); void ring.offsetWidth; ring.classList.add('go');
 }
 
+/** Smallest box containing the source point, with a little slack for fingers. */
+function trackAt(x, y) {
+  const slack = 12 / view.scale;
+  return tracks.filter((t) => x >= t.bbox.x - slack && x <= t.bbox.x + t.bbox.w + slack && y >= t.bbox.y - slack && y <= t.bbox.y + t.bbox.h + slack)
+    .sort((a, b) => a.bbox.w * a.bbox.h - b.bbox.w * b.bbox.h)[0];
+}
+
+/**
+ * Manual box fallback (nothing detected / long-press on empty area): the segmentation blob around the point, else a
+ * centred ~70 % rectangle. The box is added as a persistent manual track and identification starts right away.
+ */
+let manualBusy = false;
+async function manualBoxAt(x, y) {
+  if (!src || manualBusy || !detector) return;
+  manualBusy = true;
+  const cur = src;
+  try {
+    let quad = null;
+    const frame = grabFrame();
+    if (frame) {
+      const k = cur.w / frame.width;
+      try { quad = (await detector.region(frame, x / k, y / k))?.quad?.map((p) => [p[0] * k, p[1] * k]); } catch (e) { console.warn('region search failed', e); }
+    }
+    if (src !== cur) return;
+    if (!quad) { // centred ~70 % rect around the tap, kept inside the frame
+      const bw = cur.w * 0.7, bh = cur.h * 0.7;
+      const x0 = Math.min(cur.w - bw, Math.max(0, x - bw / 2)), y0 = Math.min(cur.h - bh, Math.max(0, y - bh / 2));
+      quad = [[x0, y0], [x0 + bw, y0], [x0 + bw, y0 + bh], [x0, y0 + bh]];
+    }
+    toast('No stamp outline found - using selected area');
+    const t = tracker.addManual(quad);
+    tracks = tracker.visible();
+    debug.manualBoxes = (debug.manualBoxes || 0) + 1;
+    enqueue(t, true);
+  } finally { manualBusy = false; }
+}
+
 overlay.addEventListener('click', (e) => {
   if (!src || gestured) return;
   const { x: sx, y: sy } = rectXY(e);
   const [x, y] = view.toSource(sx, sy);
-  // smallest box containing the tap, with a little slack for fingers
-  const slack = 12 / view.scale;
-  const hit = tracks.filter((t) => x >= t.bbox.x - slack && x <= t.bbox.x + t.bbox.w + slack && y >= t.bbox.y - slack && y <= t.bbox.y + t.bbox.h + slack)
-    .sort((a, b) => a.bbox.w * a.bbox.h - b.bbox.w * b.bbox.h)[0];
+  const hit = trackAt(x, y);
   if (!hit) { // empty area: focus there (ring is shown even where focusing is unsupported)
     showFocusRing(sx, sy);
     if (src.kind === 'camera') cam?.focusAt(Math.min(1, Math.max(0, x / src.w)), Math.min(1, Math.max(0, y / src.h)));
+    else if (!tracks.length) manualBoxAt(x, y); // photo mode and nothing detected: use the selected area
     return;
   }
   const rec = recordOf(hit);

@@ -52,6 +52,70 @@ try {
     await ctx.close();
   }
 
+  /* ---------- 1b. close-up photos: ONE large stamp touching its neighbours (real-world failure) + manual fallback ---------- */
+  const iou = (a, b) => { const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x), h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y), i = w > 0 && h > 0 ? w * h : 0; return i / (a.w * a.h + b.w * b.h - i); };
+  const CLOSEUPS = [
+    { file: 'closeup-stockbook-portrait.jpg', rect: { x: 108, y: 440, w: 864, h: 1115 }, shot: 'detect-closeup-stockbook', views: [{ width: 412, height: 869 }, { width: 360, height: 740 }] },
+    { file: 'closeup-landscape-light.jpg', rect: { x: 285, y: 220, w: 1230, h: 758 }, shot: 'detect-closeup-landscape-light', views: [{ width: 412, height: 869 }] },
+  ];
+  for (const c of CLOSEUPS) for (const vp of c.views) {
+    const ctx = await browser.newContext({ ...ctxOpts, viewport: vp }); const page = await ctx.newPage();
+    page.on('pageerror', (e) => { console.log('pageerror', e.message); failures++; });
+    await page.goto(`${BASE}/index.html?test=test-images/${c.file}&nosw`);
+    await waitSettled(page);
+    const dets = await page.evaluate(() => window.__stampDebug.detections);
+    const best = Math.max(0, ...dets.map((d) => iou(d.bbox, c.rect)));
+    if (vp.width === 412) await page.screenshot({ path: `${SHOTS}/${c.shot}.png` });
+    check(best > 0.7, `${c.file} @${vp.width}x${vp.height}: big stamp detected (IoU ${best.toFixed(2)}, ${dets.length} boxes total)`);
+    await ctx.close();
+  }
+  {
+    // forced zero detections (?dp=minArea:0.95 rejects every candidate) → photo-mode tap uses the manual fallback
+    const rect = CLOSEUPS[0].rect;
+    const open = async (extra = '') => {
+      const ctx = await browser.newContext({ ...ctxOpts, viewport: { width: 412, height: 869 } }); const page = await ctx.newPage();
+      page.on('pageerror', (e) => { console.log('pageerror', e.message); failures++; });
+      await page.goto(`${BASE}/index.html?test=test-images/${CLOSEUPS[0].file}&nosw${extra}`);
+      await waitSettled(page, 8);
+      return { ctx, page };
+    };
+    const toScreen = (page, x, y) => page.evaluate(([x, y]) => { // source px → CSS px of the still (contain fit, no zoom)
+      const r = document.querySelector('#still').getBoundingClientRect(), img = document.querySelector('#still'), k = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
+      return [r.left + (r.width - img.naturalWidth * k) / 2 + x * k, r.top + (r.height - img.naturalHeight * k) / 2 + y * k];
+    }, [x, y]);
+    let { ctx, page } = await open('&dp=minArea:0.95');
+    check((await page.evaluate(() => window.__stampDebug.detections.length)) === 0, 'forced zero detections');
+    const [tx, ty] = await toScreen(page, rect.x + rect.w / 2, rect.y + rect.h / 2);
+    await page.mouse.click(tx, ty);
+    await page.waitForFunction(() => window.__stampDebug.detections.length === 1, null, { timeout: 8000 }).catch(() => {});
+    let dets = await page.evaluate(() => window.__stampDebug.detections);
+    check(dets.length === 1 && iou(dets[0].bbox, rect) > 0.7, `tap with 0 boxes → manual box around the stamp (IoU ${dets[0] ? iou(dets[0].bbox, rect).toFixed(2) : 'none'})`);
+    check((await page.evaluate(() => window.__toasts || [])).includes('No stamp outline found - using selected area'), 'manual box toast shown');
+    await page.screenshot({ path: `${SHOTS}/manual-box-region.png` });
+    await ctx.close();
+    // tap on blank page background (no blob) → centred ~70 % rectangle
+    ({ ctx, page } = await open('&dp=minArea:0.95'));
+    const [bx, by] = await toScreen(page, 40, 1000);
+    await page.mouse.click(bx, by);
+    await page.waitForFunction(() => window.__stampDebug.detections.length === 1, null, { timeout: 8000 }).catch(() => {});
+    dets = await page.evaluate(() => window.__stampDebug.detections);
+    const b0 = dets[0]?.bbox;
+    check(!!b0 && Math.abs(b0.w / 1080 - 0.7) < 0.02 && Math.abs(b0.h / 2000 - 0.7) < 0.02, `tap on background → centred 70% fallback box (${b0 ? `${Math.round(b0.w)}x${Math.round(b0.h)}` : 'none'})`);
+    await page.screenshot({ path: `${SHOTS}/manual-box-fallback-rect.png` });
+    await ctx.close();
+    // long-press (500 ms) on an empty area works with boxes present; a plain tap there does not create a box
+    ({ ctx, page } = await open());
+    const n0 = (await page.evaluate(() => window.__stampDebug.detections)).length;
+    const [lx, ly] = await toScreen(page, 40, 1000); // dark page, left of the big stamp
+    await page.mouse.click(lx, ly); await page.waitForTimeout(600);
+    check((await page.evaluate(() => window.__stampDebug.manualBoxes || 0)) === 0, 'plain tap on empty area with boxes present = focus only');
+    await page.mouse.move(lx, ly); await page.mouse.down(); await page.waitForTimeout(700); await page.mouse.up();
+    await page.waitForFunction(() => window.__stampDebug.manualBoxes === 1, null, { timeout: 8000 }).catch(() => {});
+    check((await page.evaluate(() => window.__stampDebug.manualBoxes || 0)) === 1, 'long-press on empty area → manual box');
+    await page.screenshot({ path: `${SHOTS}/manual-box-longpress.png` });
+    await ctx.close();
+  }
+
   /* ---------- 2. mock identification → red box → inventory → memory ---------- */
   {
     const ctx = await browser.newContext(ctxOpts); const page = await ctx.newPage();

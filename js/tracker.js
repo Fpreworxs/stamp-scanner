@@ -32,6 +32,12 @@ export class Tracker {
     this.tracks = []; this.nextId = 1;
   }
   reset() { this.tracks = []; }
+  /** User-selected box (no detection behind it): lives until the source changes; real detections may still refine it. */
+  addManual(quad) {
+    const q = orderQuad(quad);
+    const t = { id: this.nextId++, quad: q, bbox: bboxOf(q), hits: 99, missed: 0, recordId: null, idState: 'none', lookupAt: 99, keep: true, manualBox: true };
+    this.tracks.push(t); return t;
+  }
   /** @param {{quad:number[][]}[]} dets detections in source pixel coordinates */
   update(dets) {
     const cands = dets.map((d) => { const quad = orderQuad(d.quad); return { quad, bbox: bboxOf(quad) }; });
@@ -52,7 +58,7 @@ export class Tracker {
       if (usedC.has(ci)) return;
       this.tracks.push({ id: this.nextId++, quad: c.quad, bbox: c.bbox, hits: 1, missed: 0, recordId: null, idState: 'none', lookupAt: 5 });
     });
-    this.tracks = this.tracks.filter((t) => t.missed <= this.maxMissed);
+    this.tracks = this.tracks.filter((t) => t.keep || t.missed <= this.maxMissed);
     return this.visible();
   }
   /** Tracks confirmed by enough hits (hides one-frame noise). */

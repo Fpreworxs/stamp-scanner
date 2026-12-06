@@ -39,6 +39,7 @@ export function esc(s) {
 
 let toastTimer;
 export function toast(msg, ms = 3000) {
+  (window.__toasts ||= []).push(msg); // test hook
   const el = $('#toast');
   el.textContent = msg; el.hidden = false;
   clearTimeout(toastTimer);

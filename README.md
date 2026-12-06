@@ -43,7 +43,15 @@ Each identified crop is stored with a 64-bit pHash (DCT) + 64-bit dHash and a co
 - The inventory is in IndexedDB on the device; export/import JSON/CSV from the Inventory ⋯ menu.
 
 ## How detection works
-Frames are downscaled to 560 px wide and processed in a Web Worker running vendored **OpenCV.js 4.10** (`vendor/opencv.js`, loaded lazily, ~10 MB, cached by the service worker): gray → Gaussian blur → Canny → morphological close (merges perforations) → external contours → filters (min-area-rect area 0.3–40 % of frame, aspect 0.4–2.5, fill ≥ 0.72, convexity ≥ 0.85, ≤ 8 polygon vertices) → non-max suppression. A main-thread **IoU tracker** gives persistent IDs, EMA-smoothed corners and keeps tracks alive for 6 missed frames.
+Frames are downscaled to 560 px wide and processed in a Web Worker running vendored **OpenCV.js 4.10** (`vendor/opencv.js`, loaded lazily, ~10 MB, cached by the service worker). Several candidate passes feed one shape filter (min-area-rect area 0.3–90 % of frame, aspect 0.4–2.5, fill ≥ 0.72, convexity ≥ 0.85, ≤ 8 polygon vertices):
+- **A – edges:** gray → blur → Canny → morphological close (merges perforations) → external contours.
+- **B – segmentation:** Otsu split, border-majority = page, small open (drops perforation teeth), plus an *erosion* variant (r = 2) whose rects are re-inflated – this keeps near-touching stamps apart where A's close merges them, and handles one large stamp (close-ups) next to neighbours.
+- **Extras (only if A+B found < 3 boxes):** stronger erosions (r = 4, 7) and a half-resolution edge pass. So busy album pages cost ~+3 ms/frame, close-ups ~30 ms worst case (measured in Chromium, 560×1037 frame).
+- **Selection:** partial stamps touching the image border are kept with a stricter fill and score penalty (blobs touching ≥ 3 sides are dropped); a candidate that is mostly the union of ≥ 2 good smaller candidates is rejected; the rest goes through best-first NMS (score ∝ fill³·√area).
+
+A main-thread **IoU tracker** gives persistent IDs, EMA-smoothed corners and keeps tracks alive for 6 missed frames.
+
+**Manual fallback:** in photo mode with 0 boxes a tap on the image, and a **long-press (500 ms) on any empty area in every mode**, searches for the dominant blob around that point (all passes, looser limits), else uses a centred 70 % rectangle, shows "No stamp outline found - using selected area", and identifies it as a manual box that lasts until the source changes. With the camera running, a plain tap on an empty area still only focuses.
 
 ## Development / tests
 No build step: serve the folder with any static server (`python3 -m http.server`; camera needs HTTPS or `localhost`).
