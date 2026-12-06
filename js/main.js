@@ -5,12 +5,14 @@ import { View, MAX_DIGITAL_ZOOM, MAX_STILL_ZOOM } from './view.js';
 import { CameraControl, RESOLUTIONS, measureVideoFps } from './camera.js';
 import { candidateSizes, autoSelect } from './resolution.js';
 import { captureSharpCrop } from './capture.js';
+import { mapQuadToPhoto } from './sharp.js';
 import { Detector, DETECT_WIDTH } from './detector.js';
-import { Tracker } from './tracker.js';
+import { Tracker, iou } from './tracker.js';
 import { drawOverlay, styleFor } from './overlay.js';
 import { cropQuad, canvasToJpegDataUrl, thumbnail, hashCrop, decodeImage } from './crop.js';
 import { computeHashes } from './phash.js';
-import { identify } from './llm.js';
+import { identify, identifyBatch } from './llm.js';
+import { BATCH_EDGE, SINGLE_EDGE, STABLE_MS, COOLDOWN_MS, RATE_LIMIT_MSG, StabilityMonitor, identifyEntries } from './batch.js';
 import { memory } from './memory.js';
 import { dbPut } from './db.js';
 import { settings, saveSettings, initSettingsUI } from './settings.js';
@@ -32,7 +34,9 @@ let tracks = [];             // visible tracks (source px coordinates)
 // Test / debug hook (see tests/playwright)
 const debug = (window.__stampDebug = { detections: [], fps: 0, ready: false, rawCount: 0, frames: 0, lastCrop: null,
   setZoom: (z, ax, ay) => setZoom(z, ax, ay), getZoom: () => ({ zoom: getZoom(), mode: optical() ? 'optical' : 'digital', label: $('#zoomLabel').textContent }),
-  setGap: (ms) => { AUTO_GAP_MS = ms; }, source: () => (src ? { kind: src.kind, w: src.w, h: src.h } : null), enqueueAll: () => identifyAll() });
+  setGap: (ms) => { AUTO_GAP_MS = ms; },
+  setBatchTiming: ({ stableMs, cooldownMs }) => { if (stableMs != null) { stability.holdMs = stableMs; } if (cooldownMs != null) COOLDOWN = cooldownMs; },
+  addManualBox: (quad) => { const t = tracker.addManual(quad); tracks = tracker.visible(); return t.id; }, attempted: () => [...attempted], source: () => (src ? { kind: src.kind, w: src.w, h: src.h } : null), enqueueAll: () => identifyAll() });
 
 /* ---------------- source handling ---------------- */
 function setLoading(text) { $('#loading').hidden = !text; if (text) $('#loadingText').textContent = text; }
@@ -45,7 +49,7 @@ async function ensureDetector() {
 }
 
 function setSource(s) {
-  src = s; tracker.reset(); tracks = []; stillRuns = 0;
+  src = s; tracker.reset(); tracks = []; stillRuns = 0; attempted.clear(); failedBoxes = []; stability.reset();
   view.maxZoom = s.kind === 'still' ? MAX_STILL_ZOOM : MAX_DIGITAL_ZOOM;
   view.setSource(s.w, s.h, s.kind === 'camera' ? 'cover' : 'contain');
   view.resetZoom(); // digital zoom never survives a new source / stream restart
@@ -245,20 +249,21 @@ function hashTrack(t) {
   return computeHashes(hashCrop(pix(), t.quad)); // same normalisation for live frames and full-res stills
 }
 
-/** Per-frame housekeeping: instant labelling from memory, queue auto-identification. */
+/** Per-frame housekeeping: instant labelling from memory, then the Auto-ID batch scheduler. */
 function afterTracking() {
   for (const t of tracks) {
     if (t.recordId && !memory.byId(t.recordId)) { t.recordId = null; t.idState = 'none'; } // deleted from inventory
     if (t.recordId || t.hits < t.lookupAt || t.idState === 'running') continue;
     t.lookupAt = t.hits + 20; // retry lookups every ~20 detections
-    const hashes = hashTrack(t);
-    const m = memory.match(hashes, settings.hashDist);
-    if (m) { t.recordId = m.record.id; t.idState = 'done'; t.fromMemory = true; continue; }
-    if (settings.autoId && t.idState === 'none') enqueue(t, false);
+    t.looked = true;          // memory has been consulted at least once: eligible for Auto-ID batches
+    const m = memory.match(hashTrack(t), settings.hashDist);
+    if (m) { t.recordId = m.record.id; t.idState = 'done'; t.fromMemory = true; }
   }
+  autoBatchTick();
 }
 
-// Identification queue: max 1 concurrent request; auto jobs are rate-limited, manual taps jump the queue.
+// Single-stamp identification queue (tap / long-press): max 1 concurrent single request; manual taps jump the queue.
+// Batches (Auto-ID, Identify all) run on their own serial chain below, so at most one batch plus one single request are in flight.
 const queue = []; let busy = false, lastStart = 0;
 let AUTO_GAP_MS = 2500;
 function enqueue(t, manual) {
@@ -310,15 +315,137 @@ async function identifyTrack(t) {
   }
 }
 
-/** Queue every box that is not yet identified (rate-limited like auto-ID; manual taps still jump the queue). */
-function identifyAll() {
-  let n = 0;
-  for (const t of tracks) {
-    if (recordOf(t) || t.idState === 'queued' || t.idState === 'running') continue;
-    t.notStamp = false; enqueue(t, false); n++;
+/* ---------------- batched identification (Auto-ID + "Identify all") ---------------- */
+// One request per chunk of <= 12 crops (768 px), strictly one batch in flight; missing items are retried individually at 1600 px,
+// HTTP 429 is backed off (see batch.js). Live Auto-ID waits for a steady scene, never refires for the same tracks and keeps a cooldown.
+const isPending = (t) => t.idState === 'queued' || t.idState === 'running';
+const stability = new StabilityMonitor();
+const attempted = new Set();   // track ids already sent by Auto-ID (a failed track is only retried by a manual tap)
+let failedBoxes = [];          // boxes of failed Auto-ID attempts (a re-created track on the same spot is not retried either), expire after 60 s
+let COOLDOWN = COOLDOWN_MS, nextBatchAt = 0, batchChain = Promise.resolve(), batchJobs = 0;
+const plural = (n) => `${n} stamp${n === 1 ? '' : 's'}`;
+
+function autoBatchTick() {
+  const now = performance.now();
+  if (!settings.autoId || src?.kind !== 'camera') { stability.reset(); return; }
+  if (!stability.update(tracks, now) || batchJobs || now < nextBatchAt) return;
+  failedBoxes = failedBoxes.filter((f) => f.until > now);
+  const cand = tracks.filter((t) => t.looked && !t.recordId && !isPending(t) && !attempted.has(t.id)
+    && !failedBoxes.some((f) => iou(f.bbox, t.bbox) >= 0.6));
+  if (!cand.length) return;
+  cand.forEach((t) => attempted.add(t.id));
+  identifyBatchTracks(cand);
+}
+
+/** Mark the tracks pending (dashed yellow) and run them as a batch job after any batch already in flight. */
+function identifyBatchTracks(list) {
+  list = list.filter((t) => tracker.tracks.includes(t) && !recordOf(t) && !isPending(t));
+  if (!list.length) return Promise.resolve(0);
+  const cur = src;
+  for (const t of list) { t.idState = 'queued'; t.notStamp = false; t.manual = false; }
+  toast(`Identifying ${plural(list.length)}…`, 0);
+  batchJobs++;
+  const job = batchChain.then(() => runBatchJob(list, cur)).catch((e) => {
+    console.error(e); list.forEach((t) => { if (isPending(t)) t.idState = 'error'; });
+    toast('Identification failed: ' + (e.message || e), 6000);
+  }).finally(() => { batchJobs--; nextBatchAt = performance.now() + COOLDOWN; });
+  batchChain = job;
+  return job;
+}
+
+/**
+ * Crops for a batch. Review: from the full-resolution still. Live: from ONE ImageCapture still (all quads are mapped from video to
+ * photo coordinates, falling back per crop to a snapshot of the video frame when the mapping looks implausible), or entirely from the
+ * video snapshot when takePhoto is unavailable / fails. Quads are the tracks' current ones at capture time; tracks that vanished
+ * while the still was being taken are skipped.
+ */
+async function gatherEntries(list, cur) {
+  const quads = new Map(list.map((t) => [t, t.quad.map((p) => [...p])]));
+  let frame = null, bmp = null, zoomRatio = 1;
+  const vw = cur.w, vh = cur.h;
+  if (cur.kind === 'camera') {
+    if (video.videoWidth !== vw || video.videoHeight !== vh) return { entries: [], bmp: null };
+    frame = document.createElement('canvas'); frame.width = vw; frame.height = vh;
+    frame.getContext('2d').drawImage(video, 0, 0); // snapshot at the moment the quads were taken (fallback source)
+    if (cam?.canTakePhoto) {
+      try {
+        const z0 = cam.currentZoom();
+        bmp = await createImageBitmap(await cam.takeStill());
+        zoomRatio = cam.currentZoom() / z0;
+      } catch (e) { console.warn('takePhoto failed, batch crops come from the video frame:', e.message || e); bmp = null; }
+    }
   }
-  toast(n ? `Identifying ${n} stamp${n === 1 ? '' : 's'}…` : tracks.length ? 'All boxes are already identified' : 'No boxes to identify - long-press a stamp to add one');
-  return n;
+  const entries = [];
+  for (const t of list) {
+    if (src !== cur || !tracker.tracks.includes(t) || t.recordId) continue; // disappeared meanwhile
+    let source = cur.kind === 'camera' ? frame : pix(), quad = quads.get(t), from = cur.kind === 'camera' ? 'video' : 'still';
+    if (bmp) {
+      const m = mapQuadToPhoto(quad, { w: vw, h: vh }, { w: bmp.width, h: bmp.height }, { zoomRatio });
+      if (m) { source = bmp; quad = m.quad; from = 'photo'; }
+    }
+    const hashes = computeHashes(hashCrop(source, quad)); // same normalisation as the live lookups
+    const m = memory.match(hashes, settings.hashDist);
+    if (m) { t.recordId = m.record.id; t.idState = 'done'; t.fromMemory = true; entries.push({ t, memory: true }); continue; }
+    const canvas = cropQuad(source, quad, { pad: 0.04, maxEdge: BATCH_EDGE });
+    let single = null;
+    entries.push({ t, hashes, canvas, from, batchUrl: canvasToJpegDataUrl(canvas, 0.85),
+      single: () => (single ||= cropQuad(source, quad, { pad: 0.04, maxEdge: SINGLE_EDGE })),
+      singleUrl() { return canvasToJpegDataUrl(this.single(), 0.9); } });
+  }
+  return { entries, bmp };
+}
+
+async function runBatchJob(list, cur) {
+  const total = list.length;
+  const drop = () => list.forEach((t) => { if (isPending(t)) t.idState = 'none'; });
+  if (src !== cur) return drop(); // source changed while waiting for the previous batch
+  list = list.filter((t) => tracker.tracks.includes(t) && !t.recordId);
+  let progress = `Identifying ${plural(total)}…`;
+  toast(progress, 0);
+  const { entries: all, bmp } = await gatherEntries(list, cur);
+  try {
+    const memHits = all.filter((e) => e.memory).length, entries = all.filter((e) => !e.memory);
+    drop(); // tracks that vanished / were not gathered return to unidentified
+    entries.forEach((e) => { e.t.idState = 'running'; });
+    debug.lastBatch = { requested: total, sent: entries.length, fromMemory: memHits, sources: entries.map((e) => e.from), crops: entries.map((e) => [e.canvas.width, e.canvas.height]) };
+    let ok = memHits, failed = 0, firstError = '', done = 0;
+    if (entries.length) {
+      const meta = { provider: settings.provider, model: settings.provider === 'gemini' ? settings.gemini.model : settings.openai.model };
+      await identifyEntries(entries, {
+        settings, identifyBatch, identify,
+        sleep: async (ms) => { await sleep(ms); toast(progress, 0); },
+        onRateLimit: ({ delayMs }) => toast(RATE_LIMIT_MSG, delayMs),
+        onChunk: async (start, outs) => {
+          for (let i = 0; i < outs.length; i++) {
+            const e = entries[start + i], out = outs[i], t = e.t;
+            try {
+              if (out.error || !out.result) throw out.error || new Error('no answer');
+              if (!out.result.is_stamp) { t.idState = 'error'; t.notStamp = true; failed++; continue; }
+              const cv = out.individual ? e.single() : e.canvas;
+              const rec = makeRecord(out.result, thumbnail(cv, 800, 0.85), e.hashes[0], { thumbSm: thumbnail(cv, 160, 0.75), ...meta });
+              await dbPut(rec); memory.set(rec);
+              t.recordId = rec.id; t.idState = 'done'; ok++;
+            } catch (err) {
+              t.idState = 'error'; failed++; firstError ||= err.message || String(err);
+              if (cur.kind === 'camera') failedBoxes.push({ bbox: { ...t.bbox }, until: performance.now() + 60000 });
+              console.warn('identification failed:', err);
+            }
+          }
+          done += outs.length;
+          if (done < entries.length) { progress = `Identifying ${plural(total)}… (${done + memHits} of ${total})`; toast(progress, 0); }
+        },
+      });
+    }
+    toast(`Identified ${ok} of ${total}${failed ? ` (${failed} failed${firstError ? ': ' + firstError.slice(0, 120) : ''} - tap a box to retry)` : ''}`, failed ? 7000 : 4000);
+  } finally { bmp?.close?.(); drop(); }
+}
+
+/** Review mode "Identify all": every box that is not yet identified, as batches of up to 12. */
+function identifyAll() {
+  const list = tracks.filter((t) => !recordOf(t) && !isPending(t));
+  if (list.length) identifyBatchTracks(list);
+  else toast(tracks.length ? 'All boxes are already identified' : 'No boxes to identify - long-press a stamp to add one');
+  return list.length;
 }
 const pendingCount = () => tracks.filter((t) => !recordOf(t) && t.idState !== 'queued' && t.idState !== 'running').length;
 
@@ -330,7 +457,7 @@ function render() {
     const pts = t.quad.map((p) => view.toScreen(p[0], p[1]));
     const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
     const rec = recordOf(t);
-    return { id: t.id, bbox: t.bbox, hits: t.hits, state: styleFor(t, rec, settings).kind, idState: t.idState, fromMemory: !!t.fromMemory,
+    return { id: t.id, bbox: t.bbox, hits: t.hits, state: styleFor(t, rec, settings).kind, idState: t.idState, recordId: t.recordId, fromMemory: !!t.fromMemory,
       screen: { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) } };
   });
   requestAnimationFrame(render);

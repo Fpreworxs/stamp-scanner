@@ -90,24 +90,23 @@ async function http(url, init, timeoutMs = 90000) {
   } finally { clearTimeout(timer); }
 }
 
-async function callGemini(cfg, prompt, imageDataUrl) {
+// Provider calls take `parts`: [{ text } | { image: <JPEG data URL> }] in order, so single and batched requests share one path.
+async function callGemini(cfg, parts, gen = {}) {
   const model = cfg.model || 'gemini-3.5-flash-lite';
-  const parts = [{ text: prompt }];
-  if (imageDataUrl) parts.push({ inline_data: { mime_type: 'image/jpeg', data: imageDataUrl.split(',')[1] } });
+  const gp = parts.map((p) => (p.image ? { inline_data: { mime_type: 'image/jpeg', data: p.image.split(',')[1] } } : { text: p.text }));
   const data = await http(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.key },
-    body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } }),
+    body: JSON.stringify({ contents: [{ role: 'user', parts: gp }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2, ...gen } }),
   });
   const cand = data.candidates?.[0];
   if (!cand) throw new Error('Gemini returned no candidates' + (data.promptFeedback?.blockReason ? ` (${data.promptFeedback.blockReason})` : ''));
   return (cand.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || '').join('');
 }
 
-async function callOpenAI(cfg, prompt, imageDataUrl) {
+async function callOpenAI(cfg, parts) {
   const base = (cfg.baseUrl || 'https://api.x.ai/v1').replace(/\/+$/, '');
-  const content = [{ type: 'text', text: prompt }];
-  if (imageDataUrl) content.push({ type: 'image_url', image_url: { url: imageDataUrl } });
+  const content = parts.map((p) => (p.image ? { type: 'image_url', image_url: { url: p.image } } : { type: 'text', text: p.text }));
   const body = { model: cfg.model, messages: [{ role: 'user', content }], response_format: { type: 'json_object' } };
   const send = (b) => http(`${base}/chat/completions`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.key}` }, body: JSON.stringify(b),
@@ -122,16 +121,43 @@ async function callOpenAI(cfg, prompt, imageDataUrl) {
   return Array.isArray(c) ? c.map((p) => p.text || '').join('') : c;
 }
 
+/* Mock provider. Test hooks: globalThis.__mockCalls (log of calls) and globalThis.__mockConfig = { drop: [1-based indices left out
+   of a batch answer], failBatch: true, status429: n (first n calls throw HTTP 429) }. */
 let mockCount = 0;
-async function callMock() {
+const mockLog = (e) => (globalThis.__mockCalls ||= []).push({ ...e, ts: Date.now() });
+const mockCfg = () => globalThis.__mockConfig || {};
+async function mockGate() {
   await new Promise((r) => setTimeout(r, 700));
+  const c = mockCfg();
+  if (c.status429 > 0) { c.status429--; const e = new Error('HTTP 429: mock rate limit'); e.status = 429; throw e; }
   mockCount++;
-  return JSON.stringify({
-    is_stamp: true, country: 'Sardinia', issue: 'Victor Emmanuel II, embossed (MOCK)', year: 1855, face_value: '20 c',
-    colour: 'Blue', design: 'Embossed head of Victor Emmanuel II in oval', catalogue_numbers: { michel: '8', sg: '10', scott: '9' },
+}
+const MOCK_VALUES = [12, 40, 75];
+function mockItem(i, tag) {
+  const hi = MOCK_VALUES[i % 3];
+  return {
+    is_stamp: true, country: 'Sardinia', issue: `Victor Emmanuel II, embossed (MOCK ${tag})`, year: 1855 + (i % 5), face_value: `${5 * (i + 1)} c`,
+    colour: ['Blue', 'Red', 'Green'][i % 3], design: 'Embossed head of Victor Emmanuel II in oval', catalogue_numbers: { michel: String(i + 1), sg: null, scott: null },
     condition: { state: 'unused', cancellation: 'none', centring: 'good', faults: 'none' },
-    value_eur_low: 25, value_eur_high: 40, confidence: 0.9, reasoning: `Mock provider response #${mockCount} - not a real identification.`,
-  });
+    value_eur_low: Math.round(hi * 0.6), value_eur_high: hi, confidence: 0.9, reasoning: `Mock provider response #${mockCount} - not a real identification.`,
+  };
+}
+async function callMock() {
+  mockLog({ kind: 'single', n: 1 });
+  await mockGate();
+  return JSON.stringify({ ...mockItem(1, 'single'), value_eur_low: 25, value_eur_high: 40 });
+}
+async function callMockBatch(n) {
+  mockLog({ kind: 'batch', n });
+  await mockGate();
+  const c = mockCfg();
+  if (c.failBatch) throw new Error('mock batch failure');
+  const drop = new Set(c.drop || []), items = [];
+  for (let i = 0; i < n; i++) {
+    await new Promise((r) => setTimeout(r, 15)); // small per-item delay
+    if (!drop.has(i + 1)) items.push({ index: i + 1, ...mockItem(i, 'batch') });
+  }
+  return JSON.stringify(items);
 }
 
 /**
@@ -140,19 +166,109 @@ async function callMock() {
  * @param {string|null} imageDataUrl JPEG data URL
  */
 export async function identify(settings, imageDataUrl) {
-  const raw = await runProvider(settings, PROMPT, imageDataUrl);
+  const raw = await runProvider(settings, [{ text: PROMPT }, ...(imageDataUrl ? [{ image: imageDataUrl }] : [])]);
   return normalizeResult(parseJsonLoose(raw));
 }
 
-async function runProvider(settings, prompt, imageDataUrl) {
+/* ---------- batched identification ----------
+ * Design decision (measured on the real Gemini API, gemini-3.5-flash-lite, 12 crops of real Sardinia stamps): ONE request with
+ * several separately labelled images ("Stamp #1" text part before each image) plus a responseSchema returned all 12 items with
+ * complete, correct fields (10.7 s, ~13.6k prompt tokens). A single numbered contact-sheet image was faster/cheaper but returned
+ * wrong / degraded structure (missing fields). So: multi-image, not contact sheet. */
+
+export const batchPrompt = (n) => PROMPT
+  .replace(/The image is a photo crop of ONE postage stamp[^\n]*/,
+    `You receive ${n} labelled photo crops, "Stamp #1" to "Stamp #${n}", each showing ONE postage stamp (it may sit on an album page or stock card, can be slightly rotated, imperforate or perforated, used or unused, with glare or shadows). Identify each stamp independently of the others, as precisely as you can.`)
+  .replace(/Respond with STRICT JSON only[^\n]*\n\{/,
+    `Respond with STRICT JSON only (no markdown, no commentary): a JSON array with exactly one object per stamp, all ${n} of them, in order, each using exactly this structure:\n{\n  "index": 1,`)
+  + '\n- "index" is the number N of the label "Stamp #N" that precedes the image the object describes (1-based).';
+
+const nul = (type, extra = {}) => ({ type, nullable: true, ...extra });
+/** Gemini REST responseSchema for a batch answer: ARRAY of one object per stamp. */
+export const BATCH_SCHEMA = {
+  type: 'ARRAY',
+  items: {
+    type: 'OBJECT',
+    properties: {
+      index: { type: 'INTEGER' }, is_stamp: { type: 'BOOLEAN' },
+      country: nul('STRING'), issue: nul('STRING'), year: nul('INTEGER'), face_value: nul('STRING'), colour: nul('STRING'), design: nul('STRING'),
+      catalogue_numbers: nul('OBJECT', { properties: { michel: nul('STRING'), sg: nul('STRING'), scott: nul('STRING') } }),
+      condition: nul('OBJECT', { properties: { state: nul('STRING'), cancellation: nul('STRING'), centring: nul('STRING'), faults: nul('STRING') } }),
+      value_eur_low: nul('NUMBER'), value_eur_high: nul('NUMBER'), confidence: { type: 'NUMBER' }, reasoning: { type: 'STRING' },
+    },
+    required: ['index', 'is_stamp', 'confidence', 'reasoning'],
+  },
+};
+
+/** First balanced {...} or [...] in arbitrary text (string-aware), code fences stripped. Throws if none. */
+export function parseJsonAny(text) {
+  if (typeof text !== 'string') throw new Error('Empty response');
+  const t = text.replace(/```(?:json)?/gi, '').trim();
+  try { const v = JSON.parse(t); if (v && typeof v === 'object') return v; } catch { /* fall through */ }
+  const a = t.indexOf('['), o = t.indexOf('{');
+  const start = a < 0 ? o : o < 0 ? a : Math.min(a, o);
+  if (start < 0) throw new Error('No JSON in response');
+  const open = t[start], close = open === '[' ? ']' : '}';
+  let depth = 0, inStr = false, esc = false;
+  for (let i = start; i < t.length; i++) {
+    const ch = t[i];
+    if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+    if (ch === '"') inStr = true;
+    else if (ch === open) depth++;
+    else if (ch === close && --depth === 0) return JSON.parse(t.slice(start, i + 1));
+  }
+  throw new Error('Unbalanced JSON in response');
+}
+
+/**
+ * Parse a batch answer into an array of exactly n entries (index i = stamp #i+1): a normalized result, or null when the item is
+ * missing or malformed. Accepts a bare array, {stamps|results|items:[...]}, or any object holding one array; items are mapped by
+ * their 1-based "index" (positionally only if no item carries one). Never throws.
+ */
+export function parseBatchResponse(text, n) {
+  const out = new Array(n).fill(null);
+  let v;
+  try { v = parseJsonAny(text); } catch { return out; }
+  let arr = Array.isArray(v) ? v : v?.stamps ?? v?.results ?? v?.items ?? (v && typeof v === 'object' ? Object.values(v).find(Array.isArray) : null);
+  if (!Array.isArray(arr)) arr = v && typeof v === 'object' && n === 1 && 'is_stamp' in v ? [v] : null; // single object answer to a 1-stamp batch
+  if (!arr) return out;
+  const idxOf = (it) => (it && typeof it === 'object' ? toNum(it.index ?? it.stamp ?? it.id) : null);
+  const indexed = arr.some((it) => idxOf(it) !== null);
+  arr.forEach((it, pos) => {
+    if (!it || typeof it !== 'object' || Array.isArray(it)) return;
+    const idx = indexed ? idxOf(it) : pos + 1;
+    if (!Number.isInteger(idx) || idx < 1 || idx > n || out[idx - 1]) return;
+    if (!('is_stamp' in it) && !it.country && !it.issue && it.value_eur_low == null && it.value_eur_high == null) return; // malformed
+    try { out[idx - 1] = normalizeResult(it); } catch { /* leave null */ }
+  });
+  return out;
+}
+
+/**
+ * Identify several stamp crops in ONE request (multi-image, labelled "Stamp #i"). Same order as the input; entries the model
+ * skipped or garbled are null (the caller retries those individually).
+ * @param {string[]} imageDataUrls JPEG data URLs
+ */
+export async function identifyBatch(settings, imageDataUrls) {
+  const n = imageDataUrls.length;
+  if (!n) return [];
+  const parts = [{ text: batchPrompt(n) }];
+  imageDataUrls.forEach((u, i) => parts.push({ text: `Stamp #${i + 1}` }, { image: u }));
+  return parseBatchResponse(await runProvider(settings, parts, { batch: n }), n);
+}
+
+async function runProvider(settings, parts, { batch = 0 } = {}) {
   switch (settings.provider) {
     case 'gemini':
       if (!settings.gemini.key) throw new Error('Set your Gemini API key in Settings');
-      return callGemini(settings.gemini, prompt, imageDataUrl);
-    case 'openai':
+      return callGemini(settings.gemini, parts, batch ? { responseSchema: BATCH_SCHEMA } : {});
+    case 'openai': {
       if (!settings.openai.key) throw new Error('Set your API key in Settings');
-      return callOpenAI({ ...settings.openai, key: settings.openai.keys?.[settings.openai.baseUrl] ?? settings.openai.key }, prompt, imageDataUrl);
-    case 'mock': return callMock();
+      const cfg = { ...settings.openai, key: settings.openai.keys?.[settings.openai.baseUrl] ?? settings.openai.key };
+      if (batch) parts = [{ text: parts[0].text + '\nReturn a JSON object {"stamps": [ ...one object per stamp as described above... ]}.' }, ...parts.slice(1)];
+      return callOpenAI(cfg, parts);
+    }
+    case 'mock': return batch ? callMockBatch(batch) : callMock();
     default: throw new Error('Unknown provider');
   }
 }
@@ -160,7 +276,7 @@ async function runProvider(settings, prompt, imageDataUrl) {
 /** Cheap text-only request to validate key / endpoint / model. */
 export async function testConnection(settings) {
   if (settings.provider === 'mock') return 'Mock provider OK';
-  const raw = await runProvider(settings, 'Reply with the JSON object {"ok": true} and nothing else.', null);
+  const raw = await runProvider(settings, [{ text: 'Reply with the JSON object {"ok": true} and nothing else.' }]);
   const j = parseJsonLoose(raw);
   return j.ok ? 'Connection OK' : `Reply received: ${JSON.stringify(j).slice(0, 80)}`;
 }

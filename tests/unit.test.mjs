@@ -105,3 +105,92 @@ const mkView = (w, h, sw, sh, fit) => { const v = new View({ getContext: () => n
   assert.equal(o.out.chosen.w, 1920, 'a rejected constraint ends the climb silently');
 }
 console.log('unit tests passed');
+
+/* ---- batching: chunking, 429 backoff, individual retry, stability ---- */
+{
+  const { chunk, withBackoff, identifyEntries, StabilityMonitor, BATCH_MAX, BACKOFF_MS } = await import('../js/batch.js');
+  assert.equal(BATCH_MAX, 12); assert.deepEqual(BACKOFF_MS, [5000, 10000, 20000]);
+  assert.deepEqual(chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
+  assert.deepEqual(chunk([], 12), []);
+  assert.deepEqual(chunk(Array.from({ length: 17 }, (_, i) => i)).map((c) => c.length), [12, 5]);
+  assert.deepEqual(chunk(Array.from({ length: 12 }, (_, i) => i)).map((c) => c.length), [12]);
+
+  const e429 = () => Object.assign(new Error('HTTP 429'), { status: 429 });
+  // backoff: fake clock records the waits; succeeds on the 3rd call
+  {
+    const waits = [], notes = []; let calls = 0;
+    const r = await withBackoff(async () => { if (++calls < 3) throw e429(); return 'ok'; }, { sleep: async (ms) => waits.push(ms), onRateLimit: (i) => notes.push(i.attempt) });
+    assert.equal(r, 'ok'); assert.deepEqual(waits, [5000, 10000]); assert.deepEqual(notes, [1, 2]);
+  }
+  // backoff is bounded: 1 call + 3 retries, then the 429 is rethrown (no endless loop)
+  {
+    const waits = []; let calls = 0;
+    await assert.rejects(withBackoff(async () => { calls++; throw e429(); }, { sleep: async (ms) => waits.push(ms) }), (e) => e.status === 429);
+    assert.equal(calls, 4); assert.deepEqual(waits, [5000, 10000, 20000]);
+  }
+  // other errors are not retried
+  { let calls = 0; await assert.rejects(withBackoff(async () => { calls++; throw new Error('boom'); }, { sleep: async () => {} })); assert.equal(calls, 1); }
+
+  const mk = (n) => Array.from({ length: n }, (_, i) => ({ batchUrl: `b${i}`, singleUrl: () => `s${i}` }));
+  const R = (u) => ({ is_stamp: true, tag: u });
+  // 17 entries -> 2 batch calls (12 + 5), results in order
+  {
+    const calls = [];
+    const outs = await identifyEntries(mk(17), { settings: {}, sleep: async () => {}, identify: async () => { throw new Error('unexpected single'); },
+      identifyBatch: async (_, urls) => { calls.push(urls.length); return urls.map(R); } });
+    assert.deepEqual(calls, [12, 5]); assert.equal(outs.length, 17);
+    assert.ok(outs.every((o, i) => o.result.tag === `b${i}` && !o.error && !o.individual));
+  }
+  // missing item -> exactly one individual retry (with the 1600 px url); a failing individual retry is an error for that item only
+  {
+    const singles = [];
+    const outs = await identifyEntries(mk(4), { settings: {}, sleep: async () => {},
+      identifyBatch: async (_, urls) => urls.map((u, i) => (i === 1 || i === 3 ? null : R(u))),
+      identify: async (_, u) => { singles.push(u); if (u === 's3') throw new Error('bad'); return R(u); } });
+    assert.deepEqual(singles, ['s1', 's3']);
+    assert.equal(outs[1].result.tag, 's1'); assert.ok(outs[1].individual);
+    assert.equal(outs[3].result, null); assert.equal(outs[3].error.message, 'bad');
+  }
+  // batch 429 -> waits then succeeds; progress callback fires per chunk
+  {
+    const waits = [], chunks = []; let calls = 0;
+    await identifyEntries(mk(13), { settings: {}, sleep: async (ms) => waits.push(ms), identify: async () => null,
+      identifyBatch: async (_, urls) => { if (++calls === 1) throw e429(); return urls.map(R); },
+      onChunk: async (start, outs) => chunks.push([start, outs.length]) });
+    assert.deepEqual(waits, [5000]); assert.deepEqual(chunks, [[0, 12], [12, 1]]);
+  }
+  // persistent 429: bounded retries, first chunk fails, the remaining chunk is failed without any request, no individual retries
+  {
+    const waits = []; let batchCalls = 0, singles = 0;
+    const outs = await identifyEntries(mk(14), { settings: {}, sleep: async (ms) => waits.push(ms), identify: async () => { singles++; return R('x'); },
+      identifyBatch: async () => { batchCalls++; throw e429(); } });
+    assert.equal(batchCalls, 4); assert.equal(singles, 0); assert.deepEqual(waits, [5000, 10000, 20000]);
+    assert.ok(outs.length === 14 && outs.every((o) => !o.result && o.error?.status === 429));
+  }
+  // non-429 batch failure: all of that chunk fail, no individual storm, next chunk still tried
+  {
+    let batchCalls = 0, singles = 0;
+    const outs = await identifyEntries(mk(13), { settings: {}, sleep: async () => {}, identify: async () => { singles++; return R('x'); },
+      identifyBatch: async (_, urls) => { if (++batchCalls === 1) throw new Error('HTTP 500'); return urls.map(R); } });
+    assert.equal(singles, 0); assert.equal(batchCalls, 2);
+    assert.ok(outs.slice(0, 12).every((o) => o.error?.message === 'HTTP 500') && outs[12].result);
+  }
+  // stability monitor: steady >= holdMs, resets on movement or on a new/lost track
+  {
+    const box = (id, x) => ({ id, bbox: { x, y: 0, w: 100, h: 100 } });
+    const m = new StabilityMonitor({ holdMs: 1000 });
+    assert.equal(m.update([], 0), false);
+    assert.equal(m.update([box(1, 0), box(2, 200)], 0), false);
+    assert.equal(m.update([box(1, 2), box(2, 201)], 600), false);
+    assert.equal(m.update([box(1, 1), box(2, 200)], 1000), true);
+    assert.equal(m.update([box(1, 1), box(2, 200), box(3, 400)], 1100), false); // new track
+    assert.equal(m.update([box(1, 1), box(2, 200), box(3, 400)], 2000), false);
+    assert.equal(m.update([box(1, 1), box(2, 200), box(3, 400)], 2100), true);
+    assert.equal(m.update([box(1, 1), box(2, 90), box(3, 400)], 2200), false); // moved (IoU < 0.8)
+    assert.equal(m.update([box(1, 1), box(2, 90), box(3, 400)], 3200), true);
+    // slow drift is measured against the reference, not the previous frame
+    const d = new StabilityMonitor({ holdMs: 1000 }); d.update([box(1, 0)], 0);
+    for (let i = 1; i <= 10; i++) d.update([box(1, i * 5)], i * 200);
+    assert.equal(d.update([box(1, 55)], 2200), false);
+  }
+}

@@ -43,7 +43,7 @@ export function toast(msg, ms = 3000) {
   const el = $('#toast');
   el.textContent = msg; el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (el.hidden = true), ms);
+  if (ms > 0) toastTimer = setTimeout(() => (el.hidden = true), ms); // ms <= 0: persistent until the next toast
 }
 
 export function uid() {

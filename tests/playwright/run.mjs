@@ -489,6 +489,145 @@ try {
     await ctx.close();
   }
 
+  const calls = (page) => page.evaluate(() => window.__mockCalls.map((c) => `${c.kind}:${c.n}`));
+  /* ---------- 3f. BATCHED identification (mock provider): review "Identify all" ---------- */
+  {
+    const vp = { width: 412, height: 869 };
+    const newBatchPage = async (file, mockCfg = null) => {
+      const ctx = await browser.newContext({ ...ctxOpts, viewport: vp }); const page = await ctx.newPage();
+      page.on('pageerror', (e) => { console.log('pageerror', e.message); failures++; });
+      await page.addInitScript(() => localStorage.setItem('stampscanner.settings.v1', JSON.stringify({ provider: 'mock', resMigrated: true })));
+      await page.goto(`${BASE}/index.html?test=test-images/${file}&nosw`);
+      await waitSettled(page);
+      await page.evaluate((c) => { window.__mockCalls = []; window.__mockConfig = c; }, mockCfg);
+      return { ctx, page };
+    };
+    const dets = (page) => page.evaluate(() => window.__stampDebug.detections);
+    const allDone = (page, n) => page.waitForFunction((n) => { const d = window.__stampDebug.detections; return d.length === n && d.every((x) => x.idState === 'done'); }, n, { timeout: 30000 });
+    const records = (page) => page.evaluate(async () => (await import('/js/db.js')).dbAll());
+
+    /* A. 12 boxes -> exactly ONE batch request, no single requests; values map to the right boxes */
+    {
+      const { ctx, page } = await newBatchPage('album-light-perforated.jpg');
+      const before = await dets(page), n = before.length;
+      await page.click('#btnIdAll');
+      await page.waitForFunction(() => (window.__toasts || []).some((m) => /^Identifying \d+ stamps…$/.test(m)));
+      await allDone(page, n);
+      const c = await calls(page);
+      check(n >= 11 && n <= 12 && c.length === 1 && c[0] === `batch:${n}`, `Identify all (${n} boxes): exactly one batch request [${c.join(', ')}]`);
+      const after = await dets(page), recs = await records(page);
+      check(recs.length === n, `inventory has ${recs.length} records for ${n} boxes`);
+      await ctx.close();
+    }
+
+    /* B. 17 boxes -> two chunks (12 + 5); per-box values (12 / 40 / 75 EUR by index) match the red / green colouring */
+    {
+      const { ctx, page } = await newBatchPage('album-real-sardinia.jpg');
+      const before = await dets(page), n = before.length;
+      await page.click('#btnIdAll');
+      await page.waitForFunction(() => (window.__toasts || []).some((m) => /^Identifying \d+ stamps…$/.test(m)));
+      await page.waitForFunction(() => window.__stampDebug.detections.some((d) => d.idState === 'queued' || d.idState === 'running'));
+      await page.waitForTimeout(150);
+      await page.screenshot({ path: `${SHOTS}/batch-progress.png` });
+      check(await page.isVisible('#toast') && /Identifying \d+ stamps…/.test(await page.textContent('#toast')), 'persistent progress toast visible while the batch runs');
+      await allDone(page, n);
+      await page.waitForFunction(() => /^Identified \d+ of \d+/.test(document.querySelector('#toast').textContent));
+      await page.screenshot({ path: `${SHOTS}/batch-done.png` });
+      const c = await calls(page), want = n > 12 ? [`batch:12`, `batch:${n - 12}`] : [`batch:${n}`];
+      check(n >= 16 && JSON.stringify(c) === JSON.stringify(want), `${n} boxes -> ${want.length} batch requests only [${c.join(', ')}]`);
+      check((await page.textContent('#toast')) === `Identified ${n} of ${n}`, `final toast: "${await page.textContent('#toast')}"`);
+      const after = await dets(page), recs = await records(page), byId = new Map(recs.map((r) => [r.id, r]));
+      check(recs.length === n, `inventory has ${recs.length} records`);
+      check(new Set(recs.map((r) => r.catalogue_numbers?.michel)).size === Math.min(n, 12), 'records carry the distinct 1-based index of their chunk (michel = index; restarts per request)');
+      // sent order = box order at click time; the mock's index within a chunk j = i % 12 -> value [12, 40, 75][j % 3] (threshold 25: 12 green, 40 / 75 red)
+      let colourOk = 0, mapOk = 0;
+      before.forEach((b, i) => {
+        const a = after.find((d) => d.id === b.id), r = a && byId.get(a.recordId);
+        if (r && r.catalogue_numbers.michel === String((i % 12) + 1)) mapOk++;
+        if (a && a.state === ((i % 12) % 3 === 0 ? 'known' : 'valuable')) colourOk++;
+      });
+      check(mapOk === n, `record index matches the box it was sent for (${mapOk}/${n})`);
+      check(colourOk === n, `red/green colouring matches the per-box values (${colourOk}/${n})`);
+      check(recs.every((r) => r.thumb.startsWith('data:image/jpeg') && r.thumbSm), 'records have thumbnails');
+      const lb = await page.evaluate(() => window.__stampDebug.lastBatch);
+      check(lb && lb.crops.every(([w, h]) => Math.max(w, h) <= 768), `batch crops are <= 768 px (${lb && Math.max(...lb.crops.flat())} max edge)`);
+      await ctx.close();
+    }
+
+    /* C. batch answer without index 3 -> exactly ONE individual retry request; that box still gets identified */
+    {
+      const { ctx, page } = await newBatchPage('album-light-perforated.jpg', { drop: [3] });
+      const n = (await dets(page)).length;
+      await page.click('#btnIdAll');
+      await allDone(page, n);
+      const c = await calls(page);
+      check(JSON.stringify(c) === JSON.stringify([`batch:${n}`, 'single:1']), `missing index -> one individual retry [${c.join(', ')}]`);
+      const lb = await page.evaluate(() => window.__stampDebug.lastBatch);
+      check((await records(page)).length === n && lb.sent === n, 'all boxes identified after the retry');
+      await ctx.close();
+    }
+
+    /* D. HTTP 429: rate-limit toast, backoff, then success (one more batch request) */
+    {
+      const { ctx, page } = await newBatchPage('album-light-perforated.jpg', { status429: 1 });
+      const n = (await dets(page)).length;
+      await page.click('#btnIdAll');
+      await page.waitForFunction(() => (window.__toasts || []).some((m) => m.startsWith('Rate limit reached (free Gemini tier')), null, { timeout: 10000 });
+      await allDone(page, n);
+      const c = await calls(page);
+      check(JSON.stringify(c) === JSON.stringify([`batch:${n}`, `batch:${n}`]), `429 -> backoff -> retry succeeds [${c.join(', ')}]`);
+      await ctx.close();
+    }
+
+    /* E. whole-batch failure: boxes return to unidentified, failure toast, no retry loop, manual tap still works */
+    {
+      const { ctx, page } = await newBatchPage('album-light-perforated.jpg', { failBatch: true });
+      const n = (await dets(page)).length;
+      await page.click('#btnIdAll');
+      await page.waitForFunction(() => (window.__toasts || []).some((m) => /failed/.test(m) && /^Identified 0 of/.test(m)), null, { timeout: 15000 });
+      await page.waitForTimeout(1500);
+      const c = await calls(page), d = await dets(page);
+      check(c.length === 1 && d.every((x) => x.idState === 'error' && x.state === 'unknown'), `failed batch: one request, boxes unidentified again [${c.join(', ')}]`);
+      await ctx.close();
+    }
+  }
+
+  /* ---------- 3g. live Auto-ID batches (fake camera playing an album photo) ---------- */
+  {
+    fs.mkdirSync('/tmp/stamp-batch-test', { recursive: true });
+    const jpg = fs.readFileSync(path.join(ROOT, 'test-images/album-light-perforated.jpg'));
+    fs.writeFileSync('/tmp/stamp-batch-test/album.mjpeg', Buffer.concat(Array.from({ length: 40 }, () => jpg)));
+    const liveBrowser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--use-file-for-fake-video-capture=/tmp/stamp-batch-test/album.mjpeg'] });
+    try {
+      const ctx = await liveBrowser.newContext({ ...ctxOpts, viewport: { width: 412, height: 869 } }); const page = await ctx.newPage();
+      page.on('pageerror', (e) => { console.log('pageerror', e.message); failures++; });
+      await page.addInitScript(() => localStorage.setItem('stampscanner.settings.v1', JSON.stringify({ provider: 'mock', resMigrated: true, videoRes: '720p', autoId: true })));
+      await page.goto(`${BASE}/index.html?nosw`);
+      await page.evaluate(() => { window.__mockCalls = []; });
+      await page.click('#introStart');
+      await page.waitForFunction(() => window.__stampDebug?.ready && window.__stampDebug.frames > 5, null, { timeout: 60000 });
+      await page.evaluate(() => window.__stampDebug.setBatchTiming({ stableMs: 700, cooldownMs: 3000 }));
+      await page.waitForFunction(() => window.__mockCalls.length >= 1, null, { timeout: 40000 });
+      await page.waitForFunction(() => window.__stampDebug.detections.length > 0 && window.__stampDebug.detections.every((d) => d.idState === 'done'), null, { timeout: 30000 });
+      const lb1 = await page.evaluate(() => ({ ...window.__stampDebug.lastBatch, boxes: window.__stampDebug.detections.length }));
+      let c = await calls(page);
+      console.log('      live batch:', JSON.stringify({ ...lb1, crops: undefined }), `video ${JSON.stringify(await page.evaluate(() => window.__stampDebug.source()))}`);
+      check(lb1.boxes >= 3 && c.length === 1 && c[0] === `batch:${lb1.sent}` && lb1.requested === lb1.boxes, `Auto-ID: ONE batch for all ${lb1.boxes} visible boxes [${c.join(', ')}]`);
+      check(lb1.crops.every(([w, h]) => Math.max(w, h) <= 768), `live crops <= 768 px (sources: ${[...new Set(lb1.sources)].join('/')})`);
+      await page.waitForTimeout(4500); // several stability windows + cooldowns pass: tracks must not be re-sent
+      check((await calls(page)).length === 1, 'no refire for the same tracks');
+      // a new box appears -> exactly one more batch, containing only it, no earlier than the cooldown after the first batch
+      const src = await page.evaluate(() => window.__stampDebug.source());
+      const t1 = await page.evaluate(() => window.__mockCalls[0].ts);
+      await page.evaluate(({ w, h }) => window.__stampDebug.addManualBox([[w * 0.02, h * 0.02], [w * 0.1, h * 0.02], [w * 0.1, h * 0.1], [w * 0.02, h * 0.1]]), src);
+      await page.waitForFunction(() => window.__mockCalls.length >= 2, null, { timeout: 20000 });
+      await page.waitForTimeout(2500);
+      const all = await page.evaluate(() => window.__mockCalls.map((c) => ({ k: `${c.kind}:${c.n}`, ts: c.ts })));
+      check(all.length === 2 && all[1].k === 'batch:1', `new box -> one batch of 1 [${all.map((x) => x.k).join(', ')}]`);
+      check(all[1].ts - t1 >= 3000, `cooldown respected (${all[1].ts - t1} ms between batches)`);
+    } finally { await liveBrowser.close(); }
+  }
+
   /* ---------- 4. PWA: service worker caches the shell incl. opencv.js; manifest uses relative paths ---------- */
   {
     const ctx = await browser.newContext(ctxOpts); const page = await ctx.newPage();
