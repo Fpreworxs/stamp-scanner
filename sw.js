@@ -1,6 +1,6 @@
 // Service worker: app shell cached for offline use; API calls (cross-origin) are never touched.
 // Bump VERSION whenever shell files change so clients pick up the new cache.
-const VERSION = 'v1';
+const VERSION = 'v2';
 const CACHE = `stamp-scanner-${VERSION}`;
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/style.css',

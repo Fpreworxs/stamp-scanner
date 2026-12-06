@@ -5,7 +5,7 @@ import { testConnection } from './llm.js';
 const KEY = 'stampscanner.settings.v1';
 export const DEFAULTS = {
   provider: 'gemini',
-  gemini: { key: '', model: 'gemini-2.5-flash' },
+  gemini: { key: '', model: 'gemini-3.5-flash-lite' },
   // `keys` remembers one API key per base URL so switching presets does not mix keys up
   openai: { baseUrl: 'https://api.x.ai/v1', model: 'grok-4', key: '', keys: {} },
   thresholdEur: 25,

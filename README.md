@@ -20,7 +20,7 @@ Each identified crop is stored with a 64-bit pHash (DCT) + 64-bit dHash and a co
 ## Providers
 | Provider | Setup |
 |---|---|
-| Google Gemini | API key from Google AI Studio; model default `gemini-2.5-flash` (`generateContent`, JSON mode) |
+| Google Gemini | API key from Google AI Studio; model default `gemini-3.5-flash-lite` (`generateContent`, JSON mode) |
 | OpenAI-compatible | Base URL + model + key. Presets: xAI `grok-4`, OpenAI `gpt-4.1-mini` / `gpt-4o`, OpenRouter. Any `/chat/completions` endpoint with image input works |
 | Mock | Returns a fake 25–40 € stamp; for testing the UI without a key |
 

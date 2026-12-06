@@ -91,7 +91,7 @@ async function http(url, init, timeoutMs = 90000) {
 }
 
 async function callGemini(cfg, prompt, imageDataUrl) {
-  const model = cfg.model || 'gemini-2.5-flash';
+  const model = cfg.model || 'gemini-3.5-flash-lite';
   const parts = [{ text: prompt }];
   if (imageDataUrl) parts.push({ inline_data: { mime_type: 'image/jpeg', data: imageDataUrl.split(',')[1] } });
   const data = await http(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
